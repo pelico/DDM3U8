@@ -768,20 +768,22 @@
             <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
             <span class="num peak" id="dockPeak">0 B/s</span>
         </span>
-        <button type="button" class="status-dock-item dock-settings" id="dockSettings" title="设置并发任务数" onclick="openMpModal()">
+        <button type="button" class="status-dock-item dock-settings" id="dockSettings" title="下载设置（并发数 / 限速）" onclick="openMpModal()">
             <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span>
         </button>
     </div>
 
-    <!-- 并发数设置弹窗 -->
+    <!-- 下载设置弹窗（并发数 + 全局限速） -->
     <div id="mpModal" class="modal">
         <div class="modal-content">
             <span class="close-btn" onclick="closeMpModal()">&times;</span>
-            <h3 style="margin-top:0; padding-bottom:12px; border-bottom:1px solid var(--border); font-size:15px; font-weight:650;">并发任务数</h3>
-            <p style="color:var(--faint); font-size:12.5px; line-height:1.5; margin:10px 0 14px;">同时运行的最大任务数（下载 / 合并 / 音频转换共用），修改后立即生效并持久化保存。</p>
+            <h3 style="margin-top:0; padding-bottom:12px; border-bottom:1px solid var(--border); font-size:15px; font-weight:650;">下载设置</h3>
+            <p style="color:var(--faint); font-size:12.5px; line-height:1.5; margin:10px 0 4px;">同时运行的最大任务数与全局限速，修改后立即生效并持久化保存。</p>
             <label style="font-size:12.5px; font-weight:600; color:var(--muted);">最大并发数</label>
             <input type="number" id="mpInput" min="1" max="99" step="1" value="3" style="width:100%; box-sizing:border-box; margin-top:6px;">
-            <div style="display:flex; gap:10px; margin-top:16px;">
+            <label style="font-size:12.5px; font-weight:600; color:var(--muted); margin-top:14px; display:block;">全局限速（MB/s，0 为不限速）</label>
+            <input type="number" id="rlInput" min="0" step="1" value="0" style="width:100%; box-sizing:border-box; margin-top:6px;">
+            <div style="display:flex; gap:10px; margin-top:18px;">
                 <button type="button" class="btn btn-main" id="mpSave" style="flex:1;">保存</button>
                 <button type="button" class="btn btn-secondary" id="mpCancel" style="flex:1;" onclick="closeMpModal()">取消</button>
             </div>
@@ -1189,9 +1191,17 @@
             if (event.target == document.getElementById('mpModal')) closeMpModal();
         }
 
-        // ============ 并发数设置 ============
-        function openMpModal() {
+        // ============ 下载设置（并发数 + 全局限速） ============
+        async function openMpModal() {
             document.getElementById('mpInput').value = document.getElementById('dockMax').textContent || 3;
+            // 拉取当前全局限速并预填（异步失败则保留默认 0=不限速）
+            const rlInput = document.getElementById('rlInput');
+            rlInput.value = 0;
+            try {
+                const r = await apiFetch('/api/rate_limit');
+                const json = await r.json();
+                if (json && typeof json.rate_limit_mb === 'number') rlInput.value = json.rate_limit_mb;
+            } catch (e) {}
             document.getElementById('mpModal').style.display = 'block';
             setTimeout(() => document.getElementById('mpInput').focus(), 0);
         }
@@ -1199,21 +1209,27 @@
             document.getElementById('mpModal').style.display = 'none';
         }
         async function saveMaxParallel() {
-            const input = document.getElementById('mpInput');
-            const v = parseInt(input.value, 10);
-            if (!v || v < 1) { showToast('请输入不小于 1 的整数', 'error'); return; }
-            if (v > 99) { showToast('并发数过大，最大 99', 'error'); return; }
+            const mp = parseInt(document.getElementById('mpInput').value, 10);
+            if (!mp || mp < 1) { showToast('请输入不小于 1 的整数', 'error'); return; }
+            if (mp > 99) { showToast('并发数过大，最大 99', 'error'); return; }
+            let rl = parseInt(document.getElementById('rlInput').value, 10);
+            if (!rl || rl < 0) rl = 0;
             const saveBtn = document.getElementById('mpSave');
             saveBtn.disabled = true;
             try {
                 await apiFetch('/api/max_parallel', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ value: v })
+                    body: JSON.stringify({ value: mp })
+                });
+                await apiFetch('/api/rate_limit', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ value: rl })
                 });
                 closeMpModal();
                 refreshStats();
-                showToast(`并发数已设为 ${v}`);
+                showToast(`并发数已设为 ${mp}` + (rl > 0 ? `，全局限速 ${rl} MB/s` : ''));
             } catch (err) {
                 showToast(err.message || '保存失败', 'error');
             } finally {
@@ -1222,6 +1238,9 @@
         }
         document.getElementById('mpSave').onclick = saveMaxParallel;
         document.getElementById('mpInput').addEventListener('keydown', function(e) {
+            if (e.key === 'Enter') { e.preventDefault(); saveMaxParallel(); }
+        });
+        document.getElementById('rlInput').addEventListener('keydown', function(e) {
             if (e.key === 'Enter') { e.preventDefault(); saveMaxParallel(); }
         });
 

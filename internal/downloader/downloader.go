@@ -119,6 +119,11 @@ type Downloader struct {
 	// 默认 nil，无副作用。
 	OnMergeStart func()
 
+	// limiter 全局限速器（跨任务共享，nil=不限速）。
+	// 由 TaskManager 注入同一个实例，使所有下载任务的总带宽加起来
+	// 不超过设定的 MB/s。生产每个 task 复用一个实例，因此是并发安全的。
+	limiter *RateLimiter
+
 	// 已下分片耗时跟踪：用于输出 seg 耗时分布日志（诊断主动掐/慢分片）
 	segDurMu  sync.Mutex
 	segDurs   []segDuration // 成功的分片耗时
@@ -250,6 +255,126 @@ func New(cfg Config, log func(format string, v ...interface{})) *Downloader {
 		log = func(string, ...interface{}) {}
 	}
 	return &Downloader{cfg: cfg, logger: log}
+}
+
+// SetLimiter 注入全局限速器。同一实例可被多个 Downloader 共享，
+// 使所有任务的总带宽加起来不超过设定的速率。传 nil 表示不限速。
+func (d *Downloader) SetLimiter(l *RateLimiter) {
+	d.limiter = l
+}
+
+// RateLimiter 简单令牌桶全局限速器（线程安全）。
+// 以"字节/秒"为单位；rate<=0 表示不限速。供多个 Downloader 共享，
+// 从而实现"所有任务总带宽不超过 X"的全局限速。
+type RateLimiter struct {
+	mu       sync.Mutex
+	rate     float64 // bytes/s
+	capacity float64 // 桶容量（突发上限）
+	tokens   float64
+	last     time.Time
+}
+
+// NewRateLimiter 创建全局限速器，rate=bytesPerSec（<=0 不限速）。
+func NewRateLimiter(bytesPerSec int64) *RateLimiter {
+	r := &RateLimiter{last: time.Now()}
+	r.SetRate(bytesPerSec)
+	return r
+}
+
+// RateBps 返回当前速率（字节/秒，<=0 表示不限速）。
+func (r *RateLimiter) RateBps() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return int64(r.rate)
+}
+
+// SetRate 设置速率（字节/秒，<=0 不限速），返回实际生效值（字节/秒）。
+func (r *RateLimiter) SetRate(bytesPerSec int64) int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rate = float64(bytesPerSec)
+	if r.rate <= 0 {
+		// 不限速：清空令牌，WaitN 直接放行
+		r.capacity = 0
+		r.tokens = 0
+		return 0
+	}
+	// 桶容量默认可容纳 1 秒的令牌（允许短暂突发一整秒），最小 256KB
+	r.capacity = r.rate
+	if r.capacity < 256*1024 {
+		r.capacity = 256 * 1024
+	}
+	r.tokens = r.capacity
+	r.last = time.Now()
+	return int64(r.rate)
+}
+
+// WaitN 消费 n 字节的带宽配额；若令牌不足，阻塞到配额按时速攒够。
+// ctx 取消时立即返回 ctx.Err()。速率<=0（不限速）时立即放行。
+func (r *RateLimiter) WaitN(ctx context.Context, n int) error {
+	r.mu.Lock()
+	if r.rate <= 0 {
+		r.mu.Unlock()
+		return nil
+	}
+	now := time.Now()
+	// 按经过时间补充令牌
+	r.tokens += now.Sub(r.last).Seconds() * r.rate
+	if r.tokens > r.capacity {
+		r.tokens = r.capacity
+	}
+	r.last = now
+
+	need := float64(n)
+	var wait time.Duration
+	if r.tokens < need {
+		deficit := need - r.tokens
+		wait = time.Duration(deficit / r.rate * float64(time.Second))
+		r.tokens = 0
+	} else {
+		r.tokens -= need
+	}
+	r.mu.Unlock()
+
+	if wait > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+	return nil
+}
+
+// readAllLimited 从 r 读完整内容，每读到一块就按字节向 limiter 申请带宽配额
+// （limiter 为 nil 或不限速时等价于 io.ReadAll）。
+// 与 io.ReadAll 的区别仅是读取节奏按限速被打散，返回的数据完全一致。
+func readAllLimited(ctx context.Context, r io.Reader, limiter *RateLimiter) ([]byte, error) {
+	const chunk = 16 * 1024
+	var buf bytes.Buffer
+	tmp := make([]byte, chunk)
+	for {
+		// 循环开头先检查 ctx，尽快响应取消
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, err := r.Read(tmp)
+		if n > 0 {
+			if limiter != nil {
+				if werr := limiter.WaitN(ctx, n); werr != nil {
+					return nil, werr
+				}
+			}
+			buf.Write(tmp[:n])
+		}
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, err
+		}
+	}
+	return buf.Bytes(), nil
 }
 
 // Progress 返回当前进度快照（goroutine-safe）
@@ -1025,7 +1150,7 @@ func (d *Downloader) downloadFile(ctx context.Context, segURL, outPath string, b
 	}
 	defer body.Close()
 
-	data, err := io.ReadAll(body)
+	data, err := readAllLimited(segCtx, body, d.limiter)
 	if err != nil {
 		d.recordSegDuration(segIndex, time.Since(segStart), 0, err)
 		return err

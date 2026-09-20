@@ -82,6 +82,12 @@ type TaskManager struct {
 	order       []string // 按创建时间倒序
 	maxParallel int
 
+	// 全局限速（MB/s，0=不限速）。limitLimiter 是所有任务 downloader
+	// 共享的全局限速器，limitMB 是持久化的用户设定值。
+	limitMu      sync.Mutex
+	limitMB      int
+	limitLimiter *downloader.RateLimiter
+
 	downloadDir string
 	tempBaseDir string
 	ffmpegPath  string
@@ -247,13 +253,14 @@ func NewTaskManager(maxParallel int, downloadDir, tempBaseDir, ffmpegPath, finge
 		maxParallel = 1
 	}
 	return &TaskManager{
-		tasks:       map[string]*Task{},
-		maxParallel: maxParallel,
-		downloadDir: downloadDir,
-		tempBaseDir: tempBaseDir,
-		ffmpegPath:  ffmpegPath,
-		fingerprint: fingerprint,
-		dbPath:      dbPath,
+		tasks:        map[string]*Task{},
+		maxParallel:  maxParallel,
+		limitLimiter: downloader.NewRateLimiter(0), // 默认不限速
+		downloadDir:  downloadDir,
+		tempBaseDir:  tempBaseDir,
+		ffmpegPath:   ffmpegPath,
+		fingerprint:  fingerprint,
+		dbPath:       dbPath,
 	}
 }
 
@@ -533,6 +540,8 @@ func (m *TaskManager) runTask(t *Task) {
 		defer m.mu.Unlock()
 		t.Log = msg
 	})
+	// 注入全局限速器：所有任务共享同实例，限制总下载带宽（nil 字段即不限速）
+	t.dl.SetLimiter(m.limitLimiter)
 	// 注入握手失败回调：到阈值(5次)自动暂停，避免无限触发 CDN bot 风控
 	t.dl.OnHandshakeFails = func() {
 		m.Pause(t.ID)
@@ -1484,6 +1493,7 @@ func (m *TaskManager) ListFolders() []string {
 // taskRecord 是任务的可序列化形式（剥离运行时字段：cfg/cancel/dl/startedAt）
 type dbFile struct {
 	MaxParallel int          `json:"max_parallel"`
+	RateLimitMB int          `json:"rate_limit_mb"`
 	Tasks       []taskRecord `json:"tasks"`
 }
 
@@ -1546,14 +1556,16 @@ func (m *TaskManager) saveTasks() {
 			AudioTarget:    t.AudioTarget,
 		})
 	}
-	// max_parallel 一并持久化到任务 JSON，重启后沿用用户设置（而非复位到环境变量默认）
+	// max_parallel + 全局限速一并持久化到任务 JSON，重启后沿用用户设置
 	maxParallel := m.maxParallel
+	rateLimitMB := m.RateLimit()
 	dbPath := m.dbPath
 	m.mu.RUnlock()
 
 	tmp := dbPath + ".tmp"
 	data, err := json.MarshalIndent(dbFile{
 		MaxParallel: maxParallel,
+		RateLimitMB: rateLimitMB,
 		Tasks:       records,
 	}, "", "  ")
 	if err != nil {
@@ -1583,6 +1595,28 @@ func (m *TaskManager) MaxParallel() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.maxParallel
+}
+
+// SetRateLimit 动态设置全局限速（MB/s，0=不限速）。
+// 立即生效到共享限速器并触发一次调度（限速值变化不影响调度，仅保证生效），
+// 并持久化到任务 JSON。
+func (m *TaskManager) SetRateLimit(mb int) {
+	if mb < 0 {
+		mb = 0
+	}
+	m.limitMu.Lock()
+	m.limitMB = mb
+	m.limitLimiter.SetRate(int64(mb) * 1024 * 1024)
+	m.limitMu.Unlock()
+	m.saveTasks() // 持久化
+	go m.schedule()
+}
+
+// RateLimit 返回当前全局限速（MB/s，0=不限速；goroutine-safe）
+func (m *TaskManager) RateLimit() int {
+	m.limitMu.Lock()
+	defer m.limitMu.Unlock()
+	return m.limitMB
 }
 
 // LoadTasks 从 dbPath 加载任务历史（启动时调用）。
@@ -1616,6 +1650,10 @@ func (m *TaskManager) LoadTasks() {
 	// max_parallel：优先用持久化的值；用户从未设置过（旧版或首次）则用当前环境变量默认
 	if dbData.MaxParallel >= 1 {
 		m.maxParallel = dbData.MaxParallel
+	}
+	// 全局限速：优先用持久化的值；用户从未设置过（旧版或首次）则保持默认不限速
+	if dbData.RateLimitMB >= 0 {
+		m.SetRateLimit(dbData.RateLimitMB)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

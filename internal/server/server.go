@@ -79,6 +79,7 @@ func (s *Server) routes() {
 	// 前端 status dock 轮询这个，轻量、不返回任务列表
 	s.mux.HandleFunc("/api/stats", s.withAuth(s.statsHandler))
 	s.mux.HandleFunc("/api/max_parallel", s.withAuth(s.maxParallelHandler))
+	s.mux.HandleFunc("/api/rate_limit", s.withAuth(s.rateLimitHandler))
 
 	// 文件浏览
 	s.mux.HandleFunc("/api/folders", s.withAuth(s.foldersHandler))
@@ -136,6 +137,37 @@ func (s *Server) maxParallelHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	s.tm.SetMaxParallel(v)
 	writeJSON(w, http.StatusOK, map[string]int{"max_parallel": s.tm.MaxParallel()})
+}
+
+// rateLimitHandler GET/PUT /api/rate_limit — 读取或修改全局限速（MB/s，0=不限速）
+// 读：返回当前值；写：FormValue("value") 或 JSON body {"value":n} 设置并持久化。
+func (s *Server) rateLimitHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, map[string]int{"rate_limit_mb": s.tm.RateLimit()})
+		return
+	}
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	valueStr := ""
+	if r.FormValue("value") != "" {
+		valueStr = r.FormValue("value")
+	} else if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		var body struct {
+			Value int `json:"value"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
+			valueStr = strconv.Itoa(body.Value)
+		}
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(valueStr))
+	if err != nil || v < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "value 必须是 >=0 的整数（0=不限速）"})
+		return
+	}
+	s.tm.SetRateLimit(v)
+	writeJSON(w, http.StatusOK, map[string]int{"rate_limit_mb": s.tm.RateLimit()})
 }
 
 // ListenAndServe 启动 HTTP 服务
