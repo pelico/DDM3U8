@@ -638,11 +638,11 @@ func (m *TaskManager) logSegDurationSummary(t *Task, dl *downloader.Downloader) 
 		// 区分"实际下载"和"缓存命中"两个数字，便于断点续传场景诊断
 		cachedCount := len(success) - realCount
 		lines = append(lines, fmt.Sprintf(
-			"[下载摘要] 成功 %d 个 (实际下载 %d + 缓存命中 %d) (总耗时 %s, 平均 %s/片, 平均速度 %s/s)",
+			"[摘要] 成功 %d 个 (下载 %d + 缓存 %d) (总耗时 %s, 平均 %s/片, 平均速度 %s/s)",
 			len(success),
 			realCount, cachedCount,
-			totalElapsed.Truncate(time.Millisecond),
-			avgElapsed.Truncate(time.Millisecond),
+			totalElapsed.Truncate(time.Second),
+			avgElapsed.Truncate(time.Second),
 			downloader.FormatBytes(int64(avgSpeed)),
 		))
 	}
