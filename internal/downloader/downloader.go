@@ -212,6 +212,38 @@ func (d *Downloader) recordSpeed(segBytes int64) float64 {
 	return float64(total) / dur
 }
 
+// InstantSpeedBps 返回当前下载速度（bytes/s）。只读，不改变窗口，
+// 供上层做全局速度聚合（如若干任务的速度求和）。返回与 recordSpeed
+// 相同的滑动窗口口径，从而保证单任务速度与全局速度单位一致。
+func (d *Downloader) InstantSpeedBps() float64 {
+	d.speedMu.Lock()
+	defer d.speedMu.Unlock()
+	now := time.Now()
+	// 清理 30 秒前的样本
+	cutoff := now.Add(-30 * time.Second)
+	idx := 0
+	for ; idx < len(d.speedWindow); idx++ {
+		if d.speedWindow[idx].at.After(cutoff) {
+			break
+		}
+	}
+	if idx > 0 {
+		d.speedWindow = d.speedWindow[idx:]
+	}
+	if len(d.speedWindow) < 2 {
+		return 0
+	}
+	var total int64
+	for _, s := range d.speedWindow {
+		total += s.bytes
+	}
+	dur := d.speedWindow[len(d.speedWindow)-1].at.Sub(d.speedWindow[0].at).Seconds()
+	if dur <= 0 {
+		return 0
+	}
+	return float64(total) / dur
+}
+
 // FormatBytes 把字节数格式化成人类可读大小（kB/MB/GB）
 // 与 server 包原来重复的 formatBytes 合并：之前 downloader 里有 humanBytes + formatBytes
 // 两个相同实现，server 包里又有第三个，统一下载到这里 export 出去

@@ -107,74 +107,12 @@ type TaskManager struct {
 	listCacheVideos []map[string]interface{}
 	listCacheFolds  []string
 
-	// 全局下载速度统计：聚合所有活跃 downloader 的瞬时速度。
-	// 设计要点：
-	//   - 每个 downloader 自己维持 30s 滑动窗口算自己的瞬时速度
-	//   - TaskManager 维持一个全局滑动窗口，按"段结束时间"插样本，每次有分片完成
-	//     就 push 一条 (at=now, bytes=segBytes) 到 samples
-	//   - 当前总速度 = samples 中 30s 窗口内总字节 / 30s
-	//   - 峰值速度 = 历史所有样本中算出的最大值，启动后单调不减
-	// 用 mutex（不常用，锁粒度只覆盖 30s 窗口操作）即可，没必要上 atomic。
+	// 全局速度峰值（B/s，启动后单调不减，由 Stats() 按活跃任务的瞬时速度求和更新）。
+	// 与 downloader 各自的窗口口径保持一致，才能保证"求和"有物理意义。
 	speedMu       sync.Mutex
-	speedSamples  []speedSample
-	speedPeak     float64 // B/s，启动后单调不减
+	speedPeak     float64  // B/s，启动后单调不减
 	speedPeakAt   time.Time
-	speedStartMon time.Time // 首次有样本的时间（用于过滤启动期的瞬时尖峰）
-}
-
-// speedSample 全局速度窗口的一个样本：某时刻完成了一段，共若干字节
-type speedSample struct {
-	at    time.Time
-	bytes int64
-}
-
-// 速度窗口宽度：最近 30 秒累计字节 / 30 秒 = 当前 B/s
-const speedWindow = 30 * time.Second
-
-// recordGlobalSpeed 由 TaskManager 在 downloader 上报分片完成时调用。
-// 把 segBytes 在 now 时累入窗口，30s 之外的样本丢弃，
-// 同时按窗口算一次"当前总速度"，超过历史峰值则更新峰值。
-func (m *TaskManager) recordGlobalSpeed(segBytes int64) {
-	if segBytes <= 0 {
-		return
-	}
-	m.speedMu.Lock()
-	defer m.speedMu.Unlock()
-	now := time.Now()
-	m.speedSamples = append(m.speedSamples, speedSample{at: now, bytes: segBytes})
-	cutoff := now.Add(-speedWindow)
-	idx := 0
-	for ; idx < len(m.speedSamples); idx++ {
-		if m.speedSamples[idx].at.After(cutoff) {
-			break
-		}
-	}
-	if idx > 0 {
-		m.speedSamples = m.speedSamples[idx:]
-	}
-	// 启动后 1 秒内不更新峰值（避免初始一两个分片瞬间出"虚假峰值"）
-	if m.speedStartMon.IsZero() {
-		m.speedStartMon = now
-	}
-	if now.Sub(m.speedStartMon) < time.Second {
-		return
-	}
-	if len(m.speedSamples) < 2 {
-		return
-	}
-	var total int64
-	for _, s := range m.speedSamples {
-		total += s.bytes
-	}
-	dur := m.speedSamples[len(m.speedSamples)-1].at.Sub(m.speedSamples[0].at).Seconds()
-	if dur <= 0 {
-		return
-	}
-	cur := float64(total) / dur
-	if cur > m.speedPeak {
-		m.speedPeak = cur
-		m.speedPeakAt = now
-	}
+	speedStartMon time.Time // 首次有速度的时间（用于过滤启动期的瞬时尖峰）
 }
 
 // StatsSnapshot 暴露给前端的全局状态快照（/api/stats 用）
@@ -189,12 +127,21 @@ type StatsSnapshot struct {
 
 // Stats 返回全局状态快照（goroutine-safe）
 func (m *TaskManager) Stats() StatsSnapshot {
+	// 当前总速度 = 各活跃下载/转换任务瞬时速度之和。
+	// downloader 各自维护 30s 滑动窗口（InstantSpeedBps），结果与单任务 UI 完全同口径，
+	// 避免之前"窗口内字节/首尾样本时间差"的聚合在样本稀疏/密集时产生虚高。
+	var active, queued int
+	var currentSpeed float64
 	m.mu.RLock()
-	active, queued := 0, 0
 	for _, id := range m.order {
 		t := m.tasks[id]
 		switch t.Status {
-		case StatusDownload, StatusMerge, StatusConverting:
+		case StatusDownload, StatusConverting:
+			active++
+			if t.dl != nil {
+				currentSpeed += t.dl.InstantSpeedBps()
+			}
+		case StatusMerge:
 			active++
 		case StatusQueued:
 			queued++
@@ -202,29 +149,15 @@ func (m *TaskManager) Stats() StatsSnapshot {
 	}
 	m.mu.RUnlock()
 
-	m.speedMu.Lock()
 	now := time.Now()
-	cutoff := now.Add(-speedWindow)
-	// 清理过期样本
-	idx := 0
-	for ; idx < len(m.speedSamples); idx++ {
-		if m.speedSamples[idx].at.After(cutoff) {
-			break
-		}
+	// 启动后 1 秒内不记峰值（避免初始一两个分片瞬间出"虚假峰值"）
+	if m.speedStartMon.IsZero() {
+		m.speedStartMon = now
 	}
-	if idx > 0 {
-		m.speedSamples = m.speedSamples[idx:]
-	}
-	var currentSpeed float64
-	if len(m.speedSamples) >= 2 {
-		var total int64
-		for _, s := range m.speedSamples {
-			total += s.bytes
-		}
-		dur := m.speedSamples[len(m.speedSamples)-1].at.Sub(m.speedSamples[0].at).Seconds()
-		if dur > 0 {
-			currentSpeed = float64(total) / dur
-		}
+	m.speedMu.Lock()
+	if currentSpeed > m.speedPeak && now.Sub(m.speedStartMon) >= time.Second {
+		m.speedPeak = currentSpeed
+		m.speedPeakAt = now
 	}
 	peak := m.speedPeak
 	var peakAt string
@@ -499,20 +432,6 @@ func (m *TaskManager) runTask(t *Task) {
 			var bytes int64
 			var speed float64
 			_, _ = fmt.Sscanf(msg, "progress %d/%d/%d/%d/%f", &done, &total, &failed, &bytes, &speed)
-			// 把"这一段完成"上报给 TaskManager 全局速度聚合器（不分流）
-			// 即便当前节流命中（return）也要算全局——所以 Sscanf 之后无条件调用一次
-			if done > 0 {
-				// bytes 是累计已下载字节，估算本段字节：
-				//   prevBytes ≈ bytes - 本段大小。done 也是累计完成数。
-				//   但 done 可能是节流后的累计值，无法直接推出"上一次 to 这一次之间"增量。
-				//   简化：用 speed × 节流间隔 估算瞬时分片字节数（节流固定 500ms）
-				if speed > 0 {
-					segBytes := int64(speed * 0.5) // 500ms 间隔
-					if segBytes > 0 {
-						m.recordGlobalSpeed(segBytes)
-					}
-				}
-			}
 			m.mu.Lock()
 			defer m.mu.Unlock()
 			if total > 0 {
