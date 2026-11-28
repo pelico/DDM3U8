@@ -1571,11 +1571,16 @@ func (m *TaskManager) LoadTasks() {
 		m.maxParallel = dbData.MaxParallel
 	}
 	// 全局限速：优先用持久化的值；用户从未设置过（旧版或首次）则保持默认不限速
+	// 注意：此处不能调 SetRateLimit()——它内部会触发 saveTasks()，而此时任务尚未
+	// 装入 m.tasks，会把刚读出来的历史文件原子写成一个空任务列表，导致每次启动
+	// 都清空 tasks_history.json（第二次重启后记录彻底丢失、孤儿 _temp 被清理）。
 	if dbData.RateLimitMB >= 0 {
-		m.SetRateLimit(dbData.RateLimitMB)
+		m.limitMu.Lock()
+		m.limitMB = dbData.RateLimitMB
+		m.limitLimiter.SetRate(int64(dbData.RateLimitMB) * 1024 * 1024)
+		m.limitMu.Unlock()
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	// 按 createdAt 升序恢复，再反转入 order（最新在前）
 	for _, r := range dbData.Tasks {
 		t := &Task{
@@ -1630,6 +1635,11 @@ func (m *TaskManager) LoadTasks() {
 	for i := range m.order {
 		m.order[i] = tmp[i].id
 	}
+	m.mu.Unlock()
+
+	// 立即将加载后的状态（含活跃任务降级）写回磁盘，保证文件与内存一致，
+	// 避免启动阶段到下一次状态变更之间文件处于被清空的状态。
+	m.saveTasks()
 }
 
 // CleanupOrphanTempDirs 启动时清理无任务对应的 _temp 目录（对齐 armv7l）。
