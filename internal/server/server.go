@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Server Web 服务
@@ -24,6 +25,10 @@ type Server struct {
 	// indexHTML 启动时一次性把 templates/index.html 读到内存，handler 直接 w.Write
 	// 避免每次请求都 ReadFile 重新读 embed FS（armv7l 上 embed FS 走 mmap 读但仍有 syscall）
 	indexHTML []byte
+
+	// streams 在线播放代理的每任务状态（拉流客户端 + media playlist 缓存）
+	streamMu sync.Mutex
+	streams  map[string]*streamState
 }
 
 // Config Web 服务配置
@@ -54,7 +59,7 @@ func New(cfg Config) *Server {
 	if n := tm.CleanupOrphanTempDirs(); n > 0 {
 		log.Printf("[启动清理] 清理了 %d 个残留临时目录", n)
 	}
-	s := &Server{tm: tm, cfg: cfg, mux: http.NewServeMux()}
+	s := &Server{tm: tm, cfg: cfg, mux: http.NewServeMux(), streams: map[string]*streamState{}}
 	// 启动时一次性把首页 HTML 读到内存缓存，避免每次请求都 ReadFile
 	if data, err := cfg.TemplatesFS.ReadFile("templates/index.html"); err == nil {
 		s.indexHTML = data
@@ -91,6 +96,9 @@ func (s *Server) routes() {
 
 	// 点播播放：按任务 ID 提供已完成任务的成品文件（支持 Range，进度条拖动可用）
 	s.mux.HandleFunc("/api/media/", s.withAuth(s.mediaHandler))
+
+	// 在线播放（边下边播）：重写源站 m3u8 + 分片代理（有缓存读缓存，miss 拉源站并落盘）
+	s.mux.HandleFunc("/api/stream/", s.withAuth(s.streamHandler))
 
 	// 创建下载任务（与 Flask /down 完全兼容）
 	s.mux.HandleFunc("/down", s.withAuth(s.downHandler))
@@ -349,6 +357,13 @@ func (s *Server) taskActionHandler(w http.ResponseWriter, r *http.Request) {
 			} else {
 				http.Error(w, "cannot delete", http.StatusBadRequest)
 			}
+		case "delete_file": // 删除成品文件 + 任务记录（前端删除按钮，二次确认后）
+			size, err := s.tm.DeleteFile(id)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{"deleted": true, "size": size})
 		default:
 			http.Error(w, "unknown action", http.StatusBadRequest)
 		}
@@ -421,6 +436,8 @@ func (s *Server) assetHandler(w http.ResponseWriter, r *http.Request) {
 	case "plyr.css":
 		ctype = "text/css; charset=utf-8"
 	case "plyr.polyfilled.min.js":
+		ctype = "application/javascript; charset=utf-8"
+	case "hls.min.js":
 		ctype = "application/javascript; charset=utf-8"
 	case "plyr.svg":
 		ctype = "image/svg+xml"

@@ -1198,6 +1198,29 @@ func (m *TaskManager) Delete(id string) bool {
 	return true
 }
 
+// DeleteFile 删除已完成任务的成品文件并清理任务记录（前端删除按钮，二次确认后调用）。
+// 与"清理记录"（Clear/ClearSelected，只清记录不动成品文件）语义相反：
+// 这里是文件 + 记录一起删。返回删除的文件大小（字节）。
+func (m *TaskManager) DeleteFile(id string) (int64, error) {
+	// MediaPath 内含完成态校验 + 文件存在校验 + downloadDir 之下防逃逸校验
+	path, err := m.MediaPath(id)
+	if err != nil {
+		return 0, err
+	}
+	var size int64
+	if fi, err := os.Stat(path); err == nil {
+		size = fi.Size()
+	}
+	if err := os.Remove(path); err != nil {
+		return 0, fmt.Errorf("删除文件失败: %w", err)
+	}
+	// 文件删掉后把任务记录也清掉（含幂等索引与 temp 残留）
+	if !m.Delete(id) {
+		return size, fmt.Errorf("文件已删除但清理任务记录失败")
+	}
+	return size, nil
+}
+
 // Clear 清除所有非活跃任务；同时清理各自的 temp_dir
 func (m *TaskManager) Clear() int {
 	m.mu.Lock()

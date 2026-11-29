@@ -1220,15 +1220,43 @@
         }
 
         // ============ 点播播放（Plyr：倍速 / 快进 / 进度条拖动 / 全屏） ============
-        // 媒体地址是同源相对路径 /api/media/{id}：局域网 IP、Tailscale、Cloudflare Tunnel
+        // 媒体地址是同源相对路径：局域网 IP、Tailscale、Cloudflare Tunnel
         // 访问时自动跟随当前页面 host，无跨域问题。
+        // 两种喂流方式共用一套 Plyr 控制条：
+        //   成品 mp4 → /api/media/{id}（原生 video）
+        //   边下边播 → /api/stream/{id}/playlist.m3u8（hls.js 喂 MSE，iOS 走原生 HLS）
         let plyrInst = null;
+        let hlsInst = null;
         const browserPlayableExts = ['.mp4', '.m4a', '.mp3', '.aac', '.webm', '.m3u8'];
+
+        function ensurePlyr() {
+            if (plyrInst) return plyrInst;
+            const el = document.getElementById('playerVideo');
+            plyrInst = new Plyr(el, {
+                iconUrl: '/assets/plyr.svg', // 离线图标 sprite（默认指向 cdn.plyr.io，内网不可达）
+                controls: ['play-large', 'restart', 'rewind', 'play', 'fast-forward', 'progress', 'current-time', 'duration', 'mute', 'volume', 'speed', 'settings', 'pip', 'fullscreen'],
+                speed: { selected: 1, options: [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] },
+                settings: ['speed', 'loop'],
+                seekTime: 10,
+                keyboard: { focused: true, global: true },
+            });
+            return plyrInst;
+        }
+
+        function destroyHls() {
+            if (hlsInst) { try { hlsInst.destroy(); } catch (e) {} hlsInst = null; }
+        }
+
+        function openPlayerModal(title) {
+            document.getElementById('playerTitle').textContent = title;
+            document.getElementById('playerModal').style.display = 'block';
+        }
 
         function closePlayer() {
             const modal = document.getElementById('playerModal');
             if (modal.style.display !== 'block') return;
             if (plyrInst) { try { plyrInst.pause(); } catch (e) {} }
+            destroyHls();
             modal.style.display = 'none';
         }
 
@@ -1248,29 +1276,74 @@
                 return;
             }
 
-            const el = document.getElementById('playerVideo');
-            document.getElementById('playerTitle').textContent = t.name || id;
-            document.getElementById('playerModal').style.display = 'block';
-
-            if (!plyrInst) {
-                plyrInst = new Plyr(el, {
-                    iconUrl: '/assets/plyr.svg', // 离线图标 sprite（默认指向 cdn.plyr.io，内网不可达）
-                    controls: ['play-large', 'restart', 'rewind', 'play', 'fast-forward', 'progress', 'current-time', 'duration', 'mute', 'volume', 'speed', 'settings', 'pip', 'fullscreen'],
-                    speed: { selected: 1, options: [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] },
-                    settings: ['speed', 'loop'],
-                    seekTime: 10,
-                    keyboard: { focused: true, global: true },
-                });
-            }
+            openPlayerModal(t.name || id);
+            const plyr = ensurePlyr();
 
             // 用 source setter 整体替换源，Plyr 会自动重建缓冲
-            plyrInst.source = {
+            plyr.source = {
                 type: isAudio ? 'audio' : 'video',
                 title: t.name || '',
                 sources: [{ src: '/api/media/' + encodeURIComponent(id) }],
             };
-            try { await plyrInst.play(); } catch (e) {
+            try { await plyr.play(); } catch (e) {
                 // 自动播放被浏览器策略拦截属正常现象（用户手动点播放即可）
+            }
+        }
+
+        // 在线播放（边下边播）：hls.js 消费本地化代理清单。
+        // 已下载/已缓存的分片直接读磁盘，缺的由代理拉源站解密落盘——播到哪存到哪。
+        async function playStream(id) {
+            const snap = window._taskSnap || { tasks: {} };
+            const t = snap.tasks[id] || {};
+            openPlayerModal(`${t.name || id}（在线播放，边下边播）`);
+            const el = document.getElementById('playerVideo');
+            const plyr = ensurePlyr();
+            plyr.source = { type: 'video', title: t.name || '', sources: [] };
+
+            const src = '/api/stream/' + encodeURIComponent(id) + '/playlist.m3u8';
+            destroyHls();
+            if (el.canPlayType('application/vnd.apple.mpegurl')) {
+                // iOS Safari：原生 HLS 支持，src 直接填
+                el.src = src;
+            } else if (window.Hls && Hls.isSupported()) {
+                hlsInst = new Hls({ maxBufferLength: 30, backBufferLength: 30 });
+                hlsInst.on(Hls.Events.ERROR, (evt, data) => {
+                    if (data.fatal) {
+                        showToast('在线播放失败: ' + (data.details || '未知错误'), 'error');
+                        destroyHls();
+                    }
+                });
+                hlsInst.loadSource(src);
+                hlsInst.attachMedia(el);
+            } else {
+                showToast('当前浏览器不支持 HLS 播放', 'error');
+                return;
+            }
+            try { await plyr.play(); } catch (e) {}
+        }
+
+        // 删除成品文件 + 任务记录（已完成行删除按钮；二次确认后执行）
+        async function deleteFileTask(taskId) {
+            const snap = window._taskSnap || { tasks: {} };
+            const t = snap.tasks[taskId] || {};
+            if (!confirm(`确定删除「${t.name || taskId}」吗？\n\n将同时删除视频文件和任务记录，此操作不可恢复。\n（仅清理记录不删文件请用底部"清理记录"）`)) return;
+            try {
+                const resp = await apiFetch(`/api/task/${encodeURIComponent(taskId)}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'delete_file' })
+                });
+                if (!resp.ok) {
+                    let msg = '删除失败';
+                    try { msg = (await resp.json()).error || msg; } catch (e) {}
+                    throw new Error(msg);
+                }
+                showToast('已删除文件和任务记录', 'success');
+                delete taskProgressCache[taskId];
+                selectedTasks.delete(taskId);
+                refreshTasks(true);
+            } catch (err) {
+                showToast(err.message || '删除失败', 'error');
             }
         }
 
@@ -1509,6 +1582,23 @@
                 for (let id of visibleIds) {
                     let t = data.tasks[id];
                     let progress = getProgress(t.log);
+                    // 下载相关任务优先用分片计数（progress.done/total）算进度条：
+                    // seg 失败等日志会覆盖 t.Log 里的百分比，日志解析会丢进度；
+                    // 分片计数来自 downloader 结构化进度，永远准确
+                    if (t.progress && t.progress.total > 0 && ['下载中', '排队中', '已暂停', '已中断', '失败'].includes(t.status)) {
+                        const p = t.progress;
+                        const pct = Math.min(100, Math.round(p.done / p.total * 1000) / 10);
+                        let txt = `已下载分片 ${p.done}/${p.total} (${pct}%)`;
+                        // 保留日志里的速度/大小估算（"下载中: X/Y (Z%) | 12MB/34MB | 3MB/s" 的后半段）
+                        if (t.log && t.log.startsWith('下载中') && t.log.includes('|')) {
+                            const extra = t.log.split('|').slice(1).join('|').trim();
+                            if (extra) txt += ` | ${extra}`;
+                        }
+                        // seg 失败信息也展示（比吞掉更直观）
+                        if (t.log && t.log.startsWith('seg ')) txt += ` · ${t.log}`;
+                        if (p.failed > 0) txt += ` · 失败 ${p.failed}`;
+                        progress = { percent: pct, text: txt };
+                    }
                     const safeId = escapeHtml(id);
                     const safeName = escapeHtml(t.name || '-');
                     const safeStatus = escapeHtml(t.status || '-');
@@ -1549,17 +1639,17 @@
                         case '已完成':
                             displayPercent = 100;
                             statusClass = 'status-done';
-                            btns = `<button class="btn btn-sm btn-main" onclick="playTask('${safeId}')">▶ 播放</button>`;
+                            btns = `<div class="btn-group"><button class="btn btn-sm btn-main" data-task-id="${safeId}" onclick="playTask(this.dataset.taskId)">▶ 播放</button><button class="btn btn-sm btn-danger" data-task-id="${safeId}" onclick="deleteFileTask(this.dataset.taskId)">删除</button></div>`;
                             break;
                         case '完成(强合)':
                             displayPercent = 100;
                             statusClass = 'status-warn';
-                            btns = `<button class="btn btn-sm btn-main" onclick="playTask('${safeId}')">▶ 播放</button>`;
+                            btns = `<div class="btn-group"><button class="btn btn-sm btn-main" data-task-id="${safeId}" onclick="playTask(this.dataset.taskId)">▶ 播放</button><button class="btn btn-sm btn-danger" data-task-id="${safeId}" onclick="deleteFileTask(this.dataset.taskId)">删除</button></div>`;
                             break;
                         case '完成(音频)':
                             displayPercent = 100;
                             statusClass = 'status-done';
-                            btns = `<button class="btn btn-sm btn-main" onclick="playTask('${safeId}')">▶ 播放</button>`;
+                            btns = `<div class="btn-group"><button class="btn btn-sm btn-main" data-task-id="${safeId}" onclick="playTask(this.dataset.taskId)">▶ 播放</button><button class="btn btn-sm btn-danger" data-task-id="${safeId}" onclick="deleteFileTask(this.dataset.taskId)">删除</button></div>`;
                             break;
                         case '已暂停':
                         case '已中断':
@@ -1582,6 +1672,12 @@
                             statusClass = 'status-error';
                     }
 
+                    // 未完成任务（非合并/转换流程、非音频任务）提供在线播：
+                    // 已下载的分片直接播，缺的边下边播顺便落盘缓存
+                    if (!['已完成', '完成(强合)', '完成(音频)', '合并中', '等待FFmpeg', '转换中'].includes(t.status) && !t.audio_target) {
+                        btns += `<button class="btn btn-sm btn-secondary" data-task-id="${safeId}" onclick="playStream(this.dataset.taskId)" style="margin-left:6px;">▶ 在线播</button>`;
+                    }
+
                     html += `
                     <tr>
                         <td><input type="checkbox" class="task-checkbox" data-task-id="${safeId}" onchange="toggleTaskSelect(this.dataset.taskId, this)" ${selectedTasks.has(id) ? 'checked' : ''}></td>
@@ -1589,7 +1685,7 @@
                         <td class="status-action-cell"><div class="status-action-wrapper"><span class="status ${statusClass}">${safeStatus}</span>${btns}</div></td>
                         <td>
                             <div class="progress-bar"><div class="progress-fill" style="width:${Math.min(displayPercent, 100)}%"></div></div>
-                            <div class="progress-text">${safeLog}</div>
+                            <div class="progress-text">${escapeHtml(progress.text || t.log || '-')}</div>
                         </td>
                     </tr>`;
                 }
@@ -1800,7 +1896,8 @@
         initScrollDetection();
         refreshNow();
     </script>
-    <!-- Plyr 播放器脚本（embed 静态资源，放 body 尾避免阻塞首屏） -->
+    <!-- Plyr 播放器 + hls.js（embed 静态资源，放 body 尾避免阻塞首屏） -->
     <script src="/assets/plyr.polyfilled.min.js"></script>
+    <script src="/assets/hls.min.js"></script>
 </body>
 </html>
