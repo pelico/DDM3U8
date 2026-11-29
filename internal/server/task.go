@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -47,6 +48,10 @@ type Task struct {
 	OutputFile string    `json:"output_file,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 
+	// 幂等键：同 key 的任务只创建一次（来自 /down 的 idempotency_key）。
+	// 持久化，重启后仍可去重。
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+
 	// 内部引用
 	cfg       downloader.Config
 	cancel    context.CancelFunc
@@ -82,6 +87,10 @@ type TaskManager struct {
 	order       []string // 按创建时间倒序
 	maxParallel int
 
+	// idemIndex 幂等键 -> 任务ID，加速 /down 的重复检测。
+	// 与 Task.IdempotencyKey 双写，删除任务时同步清理。
+	idemIndex map[string]string
+
 	// 全局限速（MB/s，0=不限速）。limitLimiter 是所有任务 downloader
 	// 共享的全局限速器，limitMB 是持久化的用户设定值。
 	limitMu      sync.Mutex
@@ -110,18 +119,18 @@ type TaskManager struct {
 	// 全局速度峰值（B/s，启动后单调不减，由 Stats() 按活跃任务的瞬时速度求和更新）。
 	// 与 downloader 各自的窗口口径保持一致，才能保证"求和"有物理意义。
 	speedMu       sync.Mutex
-	speedPeak     float64  // B/s，启动后单调不减
+	speedPeak     float64 // B/s，启动后单调不减
 	speedPeakAt   time.Time
 	speedStartMon time.Time // 首次有速度的时间（用于过滤启动期的瞬时尖峰）
 }
 
 // StatsSnapshot 暴露给前端的全局状态快照（/api/stats 用）
 type StatsSnapshot struct {
-	ActiveWorkers int     `json:"active_workers"`  // 当前正在下载/合并/转换的任务数
-	MaxWorkers    int     `json:"max_workers"`     // 并发上限
-	QueuedTasks   int     `json:"queued_tasks"`    // 排队中的任务数
-	CurrentSpeed  float64 `json:"current_speed"`   // 当前总下载速度 B/s
-	PeakSpeed     float64 `json:"peak_speed"`      // 历史峰值 B/s
+	ActiveWorkers int     `json:"active_workers"`    // 当前正在下载/合并/转换的任务数
+	MaxWorkers    int     `json:"max_workers"`       // 并发上限
+	QueuedTasks   int     `json:"queued_tasks"`      // 排队中的任务数
+	CurrentSpeed  float64 `json:"current_speed"`     // 当前总下载速度 B/s
+	PeakSpeed     float64 `json:"peak_speed"`        // 历史峰值 B/s
 	PeakAt        string  `json:"peak_at,omitempty"` // 峰值发生时间（RFC3339，空=未发生）
 }
 
@@ -187,6 +196,7 @@ func NewTaskManager(maxParallel int, downloadDir, tempBaseDir, ffmpegPath, finge
 	}
 	return &TaskManager{
 		tasks:        map[string]*Task{},
+		idemIndex:    map[string]string{},
 		maxParallel:  maxParallel,
 		limitLimiter: downloader.NewRateLimiter(0), // 默认不限速
 		downloadDir:  downloadDir,
@@ -204,7 +214,32 @@ func (m *TaskManager) Create(url, name string, headers map[string]string) string
 
 // CreateWithDir 创建新任务（指定下载目录，用于 sub_path）
 // concurrency/fingerprint 由前端传入，未传则用 manager 默认值（默认3并发、chrome指纹）
+// 保留原签名兼容所有调用点；新能力（幂等/创建即暂停）走 CreateWithDirEx。
 func (m *TaskManager) CreateWithDir(url, name string, headers map[string]string, downloadDir string, concurrency int, fingerprint string) string {
+	id, _ := m.CreateWithDirEx(url, name, headers, downloadDir, concurrency, fingerprint, "", false)
+	return id
+}
+
+// CreateWithDirEx 是 CreateWithDir 的完整版。
+//   - idemKey 非空时：若已有同 key 任务则直接复用，返回 (已有ID, false)，不新建；
+//   - paused=true 时：任务以"已暂停"入队且不触发调度，用户从网页点"恢复"才开始下载。
+//
+// 返回 (任务ID, 是否新建)。
+func (m *TaskManager) CreateWithDirEx(url, name string, headers map[string]string, downloadDir string, concurrency int, fingerprint, idemKey string, paused bool) (string, bool) {
+	// 幂等检查：持写锁查索引，命中则不新建
+	if idemKey != "" {
+		m.mu.Lock()
+		if existingID, ok := m.idemIndex[idemKey]; ok {
+			if _, still := m.tasks[existingID]; still {
+				m.mu.Unlock()
+				return existingID, false
+			}
+			// 索引指向已删除的任务，清掉陈旧条目
+			delete(m.idemIndex, idemKey)
+		}
+		m.mu.Unlock()
+	}
+
 	id := uuid.New().String()[:8]
 	ts := time.Now().Format("0102_150405")
 	fullName := fmt.Sprintf("%s_%s_%s", name, ts, id[:3])
@@ -229,24 +264,42 @@ func (m *TaskManager) CreateWithDir(url, name string, headers map[string]string,
 		cfg.Referer = ref
 	}
 
+	status, initLog := StatusQueued, "等待执行..."
+	if paused {
+		status, initLog = StatusPaused, "已暂停（创建即暂停），点恢复开始下载"
+	}
 	task := &Task{
 		ID:        id,
 		Name:      fullName,
 		URL:       url,
-		Status:    StatusQueued,
-		Log:       "等待执行...",
+		Status:    status,
+		Log:       initLog,
 		CreatedAt: time.Now(),
 		cfg:       cfg,
 		// 对外可见字段：中间件通过 download_dir / temp_dir / headers 同步任务进度
-		DownloadDir: downloadDir,
-		TempDir:     cfg.TempDir,
-		Headers:     headers,
+		DownloadDir:    downloadDir,
+		TempDir:        cfg.TempDir,
+		Headers:        headers,
+		IdempotencyKey: idemKey,
 	}
 	task.cmd = buildCmdString(cfg)
 
 	m.mu.Lock()
+	// 二次检查：从上面的幂等检查到这里之间，可能有并发请求刚建了同 key 任务。
+	// 持锁再查一次，确保同 key 只会有一个任务。
+	if idemKey != "" {
+		if existingID, ok := m.idemIndex[idemKey]; ok {
+			if _, still := m.tasks[existingID]; still {
+				m.mu.Unlock()
+				return existingID, false
+			}
+		}
+	}
 	m.tasks[id] = task
 	m.order = append([]string{id}, m.order...)
+	if idemKey != "" {
+		m.idemIndex[idemKey] = id
+	}
 	m.mu.Unlock()
 
 	// 异步做 CDN 预热（HEAD 测试 m3u8 主机响应时间和状态码）：
@@ -259,9 +312,13 @@ func (m *TaskManager) CreateWithDir(url, name string, headers map[string]string,
 	}
 
 	m.saveTasks() // 持久化：新建任务即落盘
-	go m.schedule()
+	// paused=true 时不触发调度：任务静止在"已暂停"，等用户从网页点"恢复"。
+	// 这样从源头消除"建完立即暂停"与 schedule/runTask 抢占状态的竞态。
+	if !paused {
+		go m.schedule()
+	}
 
-	return id
+	return id, true
 }
 
 // extractHost 从 URL 抽取主机部分（scheme://host/path → host）
@@ -407,6 +464,13 @@ func (m *TaskManager) runTask(t *Task) {
 	var lastProgressNanos atomic.Int64
 
 	m.mu.Lock()
+	// 竞态防护：schedule 占位(StatusDownload)到本函数加锁之间，若用户已暂停/取消，
+	// 不再覆盖状态、不启动下载，直接让出并发槽。
+	if t.Status == StatusPaused || t.Status == StatusCanceled {
+		m.mu.Unlock()
+		cancel()
+		return
+	}
 	t.cancel = cancel
 	t.Status = StatusDownload
 	t.startedAt = time.Now()
@@ -943,6 +1007,11 @@ func (m *TaskManager) runAudioExtract(t *Task) {
 
 	// 转"转换中" + 注册 cancel
 	m.mu.Lock()
+	// 竞态防护：与 runTask 同理，schedule 占位后若已被暂停/取消则直接让出槽
+	if t.Status == StatusPaused || t.Status == StatusCanceled {
+		m.mu.Unlock()
+		return
+	}
 	t.Status = StatusConverting
 	if t.cancel != nil {
 		t.cancel()
@@ -1139,6 +1208,10 @@ func (m *TaskManager) Delete(id string) bool {
 	}
 	tempDir := t.cfg.TempDir
 	delete(m.tasks, id)
+	// 同步清理幂等索引，删除后同 key 可再次创建
+	if t.IdempotencyKey != "" && m.idemIndex[t.IdempotencyKey] == id {
+		delete(m.idemIndex, t.IdempotencyKey)
+	}
 	for i, x := range m.order {
 		if x == id {
 			m.order = append(m.order[:i], m.order[i+1:]...)
@@ -1167,6 +1240,9 @@ func (m *TaskManager) Clear() int {
 			tempDirs = append(tempDirs, t.cfg.TempDir)
 		}
 		delete(m.tasks, id)
+		if t.IdempotencyKey != "" && m.idemIndex[t.IdempotencyKey] == id {
+			delete(m.idemIndex, t.IdempotencyKey)
+		}
 		n++
 	}
 	// 重建 order
@@ -1242,20 +1318,20 @@ func (m *TaskManager) Snapshot() Snapshot {
 			active++
 		}
 		v := TaskView{
-			ID:           t.ID,
-			Name:         t.Name,
-			URL:          t.URL,
-			Status:       t.Status,
-			Log:          t.Log,
-			Cmd:          t.cmd,
-			CmdStr:       t.cmd, // 与 armv7l Python 版同名同义
-			OutputFile:   t.OutputFile,
-			CreatedAt:    t.CreatedAt,
-			DownloadDir:  t.DownloadDir,
-			TempDir:      t.TempDir,
-			Headers:      t.Headers,
-			FolderTarget: t.FolderTarget,
-			AudioTarget:  t.AudioTarget,
+			ID:            t.ID,
+			Name:          t.Name,
+			URL:           t.URL,
+			Status:        t.Status,
+			Log:           t.Log,
+			Cmd:           t.cmd,
+			CmdStr:        t.cmd, // 与 armv7l Python 版同名同义
+			OutputFile:    t.OutputFile,
+			CreatedAt:     t.CreatedAt,
+			DownloadDir:   t.DownloadDir,
+			TempDir:       t.TempDir,
+			Headers:       t.Headers,
+			FolderTarget:  t.FolderTarget,
+			AudioTarget:   t.AudioTarget,
 			PrewarmStatus: t.PrewarmStatus,
 			PrewarmMs:     t.PrewarmMs,
 			PrewarmHost:   t.PrewarmHost,
@@ -1289,7 +1365,7 @@ func (m *TaskManager) Get(id string) (TaskView, bool) {
 		OutputFile: t.OutputFile, CreatedAt: t.CreatedAt,
 		DownloadDir: t.DownloadDir, TempDir: t.TempDir,
 		Headers: t.Headers, FolderTarget: t.FolderTarget,
-		AudioTarget: t.AudioTarget,
+		AudioTarget:   t.AudioTarget,
 		PrewarmStatus: t.PrewarmStatus,
 		PrewarmMs:     t.PrewarmMs,
 		PrewarmHost:   t.PrewarmHost,
@@ -1417,14 +1493,15 @@ type dbFile struct {
 }
 
 type taskRecord struct {
-	ID         string    `json:"id"`
-	Name       string    `json:"name"`
-	URL        string    `json:"url"`
-	Status     string    `json:"status"`
-	Log        string    `json:"log"`
-	Cmd        string    `json:"cmd,omitempty"`
-	OutputFile string    `json:"output_file,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID             string    `json:"id"`
+	Name           string    `json:"name"`
+	URL            string    `json:"url"`
+	Status         string    `json:"status"`
+	Log            string    `json:"log"`
+	Cmd            string    `json:"cmd,omitempty"`
+	OutputFile     string    `json:"output_file,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	IdempotencyKey string    `json:"idempotency_key,omitempty"`
 
 	// cfg 的关键字段，用于重启后重建 downloader.Config（断点续传）
 	CfgURL         string `json:"cfg_url"`
@@ -1462,6 +1539,7 @@ func (m *TaskManager) saveTasks() {
 			ID: t.ID, Name: t.Name, URL: t.URL, Status: t.Status,
 			Log: t.Log, Cmd: t.cmd, OutputFile: t.OutputFile,
 			CreatedAt:      t.CreatedAt,
+			IdempotencyKey: t.IdempotencyKey,
 			CfgURL:         t.cfg.URL,
 			CfgOutput:      t.cfg.Output,
 			CfgTempDir:     t.cfg.TempDir,
@@ -1481,19 +1559,51 @@ func (m *TaskManager) saveTasks() {
 	dbPath := m.dbPath
 	m.mu.RUnlock()
 
-	tmp := dbPath + ".tmp"
 	data, err := json.MarshalIndent(dbFile{
 		MaxParallel: maxParallel,
 		RateLimitMB: rateLimitMB,
 		Tasks:       records,
 	}, "", "  ")
 	if err != nil {
+		log.Printf("[持久化] 序列化任务历史失败: %v", err)
 		return
 	}
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+	// 目录可能不存在（首次启动 / SD 卡被重新挂载），写前确保它存在。
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
+		log.Printf("[持久化] 创建历史目录失败 %s: %v", filepath.Dir(dbPath), err)
 		return
 	}
-	_ = os.Rename(tmp, dbPath)
+	// 唯一临时文件：避免多实例指向同一 dbPath 时互相覆盖 .tmp
+	tmp, err := os.CreateTemp(filepath.Dir(dbPath), ".tasks-*.tmp")
+	if err != nil {
+		log.Printf("[持久化] 创建临时文件失败: %v", err)
+		return
+	}
+	tmpName := tmp.Name()
+	committed := false
+	defer func() {
+		_ = tmp.Close()
+		if !committed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		log.Printf("[持久化] 写入任务历史失败 %s: %v", tmpName, err)
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		log.Printf("[持久化] 刷盘任务历史失败 %s: %v", tmpName, err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		log.Printf("[持久化] 关闭临时文件失败 %s: %v", tmpName, err)
+		return
+	}
+	if err := os.Rename(tmpName, dbPath); err != nil {
+		log.Printf("[持久化] 原子替换任务历史失败 %s -> %s: %v", tmpName, dbPath, err)
+		return
+	}
+	committed = true
 }
 
 // SetMaxParallel 动态修改并发上限（下载/合并/音频转换共用）。
@@ -1586,8 +1696,9 @@ func (m *TaskManager) LoadTasks() {
 		t := &Task{
 			ID: r.ID, Name: r.Name, URL: r.URL, Status: r.Status,
 			Log: r.Log, cmd: r.Cmd, OutputFile: r.OutputFile,
-			CreatedAt:   r.CreatedAt,
-			DownloadDir: r.DownloadDir, TempDir: r.TempDir,
+			CreatedAt:      r.CreatedAt,
+			IdempotencyKey: r.IdempotencyKey,
+			DownloadDir:    r.DownloadDir, TempDir: r.TempDir,
 			Headers: r.Headers, FolderTarget: r.FolderTarget,
 			AudioTarget: r.AudioTarget,
 		}
@@ -1606,6 +1717,11 @@ func (m *TaskManager) LoadTasks() {
 			t.Log = "系统重启导致中断，可点恢复"
 		}
 		m.tasks[t.ID] = t
+		// 重建幂等索引：重启后同 key 仍不会重复建任务。
+		// 若同 key 有多条（历史遗留），仅保留最新一条的映射。
+		if t.IdempotencyKey != "" {
+			m.idemIndex[t.IdempotencyKey] = t.ID
+		}
 	}
 	// order 按创建时间倒序
 	m.order = m.order[:0]

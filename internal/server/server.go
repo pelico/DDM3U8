@@ -493,30 +493,51 @@ func (s *Server) downHandler(w http.ResponseWriter, r *http.Request) {
 
 	// 创建任务
 	created := 0
+	reused := 0
 	// 并发数（前端传入，默认3，范围1-10；非限制资源可手动调高）
 	concurrency := 3
-	if c := strings.TrimSpace(r.FormValue("concurrency")); c != "" {
+	if c := strings.TrimSpace(get("concurrency")); c != "" {
 		if n, err := strconv.Atoi(c); err == nil && n >= 1 && n <= 10 {
 			concurrency = n
 		}
 	}
 	// TLS 指纹（前端传入，默认 chrome，可选 safari/firefox）
-	fingerprint := strings.TrimSpace(r.FormValue("fingerprint"))
+	fingerprint := strings.TrimSpace(get("fingerprint"))
 	if fingerprint != "" && fingerprint != "chrome" && fingerprint != "safari" && fingerprint != "firefox" {
 		fingerprint = "" // 非法值置空，用默认
 	}
+	// paused=1：创建即暂停，不启动下载（用户从网页点"恢复"才开始）。
+	// 不传或传其他值一律照常直接下载，保持原有行为不变。
+	paused := get("paused") == "1" || strings.EqualFold(get("paused"), "true")
+	// idempotency_key：同一个 key 只保留一个任务；油猴脚本传归一化后的 URL，
+	// 服务端挡住重复推送。为空时不启用去重（兼容网页前端和老客户端）。
+	idemKey := strings.TrimSpace(get("idempotency_key"))
+	taskIDs := make([]string, 0, len(urls))
 	for i, u := range urls {
 		name := rawName
 		if len(urls) > 1 {
 			name = fmt.Sprintf("%s_%02d", rawName, i+1)
 		}
-		_ = s.tm.CreateWithDir(u, name, headers, downloadDir, concurrency, fingerprint)
-		created++
+		// 单 key 对多 URL 时拼接序号，避免多个任务共用一把锁
+		key := idemKey
+		if key != "" && len(urls) > 1 {
+			key = fmt.Sprintf("%s#%d", key, i+1)
+		}
+		id, wasCreated := s.tm.CreateWithDirEx(u, name, headers, downloadDir, concurrency, fingerprint, key, paused)
+		taskIDs = append(taskIDs, id)
+		if wasCreated {
+			created++
+		} else {
+			reused++
+		}
 	}
 
 	msg := fmt.Sprintf("已创建 %d 个任务", created)
+	if reused > 0 {
+		msg = fmt.Sprintf("已创建 %d 个任务，%d 个已存在（复用）", created, reused)
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"message": msg, "created": created,
+		"message": msg, "created": created, "reused": reused, "task_ids": taskIDs, "paused": paused,
 	})
 }
 
