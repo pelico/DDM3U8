@@ -779,7 +779,7 @@
         <div class="modal-content" style="max-width:min(960px, 94vw); padding:16px;">
             <span class="close-btn" onclick="closePlayer()">&times;</span>
             <div id="playerTitle" style="margin:0 24px 12px 0; padding-bottom:10px; border-bottom:1px solid var(--border); font-size:14px; font-weight:650; word-break:break-all; line-height:1.4;"></div>
-            <video id="playerVideo" playsinline controls style="width:100%; aspect-ratio:16/9; height:auto; border-radius:10px; background:#000;"></video>
+            <video id="playerVideo" playsinline webkit-playsinline x5-playsinline t7-video-player-type="inline" x5-video-player-type="h5-page" disablePictureInPicture controlsList="nodownload" controls style="width:100%; aspect-ratio:16/9; height:auto; border-radius:10px; background:#000;"></video>
             <div id="playerHint" style="display:none; margin-top:10px; font-size:12.5px; color:var(--muted); line-height:1.6;"></div>
         </div>
     </div>
@@ -1239,16 +1239,31 @@
         let hlsInst = null;
         const browserPlayableExts = ['.mp4', '.m4a', '.mp3', '.aac', '.webm', '.m3u8'];
 
+        // 夸克/UC/QQ 等国产浏览器会用自家播放器"接管" <video>：点全屏后进独立播放层，
+        // 关闭我们的弹窗后它还挂在页面上且无退出按钮。缓解策略：
+        //   1) video 加 x5-playsinline / t7-video-player-type=inline 等 inline 属性（上面 HTML）
+        //   2) 这类 UA 下禁用 Plyr 的全屏/PiP 控制，改为弹窗直接铺满全屏（zen 模式）——
+        //      用户不会触发系统全屏，接管层就不会出现；本弹窗的 × 按钮始终可见可关
+        const HIJACK_UA_RE = /Quark|UCBrowser|MQQBrowser|HeyTapBrowser|OppoBrowser|vivoBrowser|baiduboxapp|Baiduboxapp/i;
+        const isHijackUA = HIJACK_UA_RE.test(navigator.userAgent);
+
         function ensurePlyr() {
             if (plyrInst) return plyrInst;
             const el = document.getElementById('playerVideo');
+            let controls = ['play-large', 'restart', 'rewind', 'play', 'fast-forward', 'progress', 'current-time', 'duration', 'mute', 'volume', 'speed', 'settings', 'pip', 'fullscreen'];
+            let keyboard = { focused: true, global: true };
+            if (isHijackUA) {
+                // 接管型浏览器：去掉会触发接管层的全屏/画中画按钮
+                controls = controls.filter(c => c !== 'fullscreen' && c !== 'pip');
+                keyboard = false;
+            }
             plyrInst = new Plyr(el, {
                 iconUrl: '/assets/plyr.svg', // 离线图标 sprite（默认指向 cdn.plyr.io，内网不可达）
-                controls: ['play-large', 'restart', 'rewind', 'play', 'fast-forward', 'progress', 'current-time', 'duration', 'mute', 'volume', 'speed', 'settings', 'pip', 'fullscreen'],
+                controls: controls,
                 speed: { selected: 1, options: [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] },
                 settings: ['speed', 'loop'],
                 seekTime: 10,
-                keyboard: { focused: true, global: true },
+                keyboard: keyboard,
             });
             return plyrInst;
         }
@@ -1258,15 +1273,30 @@
         }
 
         function openPlayerModal(title) {
+            const modal = document.getElementById('playerModal');
+            const box = modal.querySelector('.modal-content');
+            const video = document.getElementById('playerVideo');
+            if (isHijackUA) {
+                // zen 全屏模式：铺满整个视口，× 按钮固定右上角
+                box.style.cssText = 'max-width:none; width:100vw; height:100vh; max-height:none; border-radius:0; margin:0; padding:12px; position:fixed; inset:0; z-index:10001; display:flex; flex-direction:column; overflow-y:auto;';
+                video.style.cssText = 'width:100%; flex:1; aspect-ratio:auto; height:auto; min-height:0; border-radius:0; background:#000;';
+            } else {
+                box.style.cssText = 'max-width:min(960px, 94vw); padding:16px;';
+                video.style.cssText = 'width:100%; aspect-ratio:16/9; height:auto; border-radius:10px; background:#000;';
+            }
             document.getElementById('playerTitle').textContent = title;
-            document.getElementById('playerModal').style.display = 'block';
+            modal.style.display = 'block';
         }
 
         function closePlayer() {
             const modal = document.getElementById('playerModal');
             if (modal.style.display !== 'block') return;
-            if (plyrInst) { try { plyrInst.pause(); } catch (e) {} }
+            // 彻底销毁：Plyr destroy 还原裸 video、清空 src 并 load()，
+            // 让浏览器接管层失去内容自然退散（仅 pause 的话部分浏览器播放器层仍挂着）
+            if (plyrInst) { try { plyrInst.pause(); plyrInst.destroy(); } catch (e) {} plyrInst = null; }
             destroyHls();
+            const el = document.getElementById('playerVideo');
+            try { el.pause(); el.removeAttribute('src'); el.load(); } catch (e) {}
             modal.style.display = 'none';
         }
 
