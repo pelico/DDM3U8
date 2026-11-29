@@ -108,30 +108,20 @@ type TaskManager struct {
 	// 不加锁会并发 json.Marshal + WriteFile 浪费 CPU 和 IO
 	saveMu sync.Mutex
 
-	// 列表缓存：ListVideoFiles / ListFolders 每次 API 调用都全盘 Walk
+	// 列表缓存：ListFolders 每次 API 调用都全盘 ReadDir
 	// 几十 GB 视频库时前端明显卡。加 5s TTL 自动过期（不手动 invalidate：
 	// 新建/完成任务让前端能晚 5s 看到结果，代价小；避免增加 API 路径耦合）
-	listCacheMu     sync.Mutex
-	listCacheAt     time.Time
-	listCacheVideos []map[string]interface{}
-	listCacheFolds  []string
-
-	// 全局速度峰值（B/s，启动后单调不减，由 Stats() 按活跃任务的瞬时速度求和更新）。
-	// 与 downloader 各自的窗口口径保持一致，才能保证"求和"有物理意义。
-	speedMu       sync.Mutex
-	speedPeak     float64 // B/s，启动后单调不减
-	speedPeakAt   time.Time
-	speedStartMon time.Time // 首次有速度的时间（用于过滤启动期的瞬时尖峰）
+	listCacheMu    sync.Mutex
+	listCacheAt    time.Time
+	listCacheFolds []string
 }
 
 // StatsSnapshot 暴露给前端的全局状态快照（/api/stats 用）
 type StatsSnapshot struct {
-	ActiveWorkers int     `json:"active_workers"`    // 当前正在下载/合并/转换的任务数
-	MaxWorkers    int     `json:"max_workers"`       // 并发上限
-	QueuedTasks   int     `json:"queued_tasks"`      // 排队中的任务数
-	CurrentSpeed  float64 `json:"current_speed"`     // 当前总下载速度 B/s
-	PeakSpeed     float64 `json:"peak_speed"`        // 历史峰值 B/s
-	PeakAt        string  `json:"peak_at,omitempty"` // 峰值发生时间（RFC3339，空=未发生）
+	ActiveWorkers int     `json:"active_workers"` // 当前正在下载/合并/转换的任务数
+	MaxWorkers    int     `json:"max_workers"`    // 并发上限
+	QueuedTasks   int     `json:"queued_tasks"`   // 排队中的任务数
+	CurrentSpeed  float64 `json:"current_speed"`  // 当前总下载速度 B/s
 }
 
 // Stats 返回全局状态快照（goroutine-safe）
@@ -158,30 +148,11 @@ func (m *TaskManager) Stats() StatsSnapshot {
 	}
 	m.mu.RUnlock()
 
-	now := time.Now()
-	// 启动后 1 秒内不记峰值（避免初始一两个分片瞬间出"虚假峰值"）
-	if m.speedStartMon.IsZero() {
-		m.speedStartMon = now
-	}
-	m.speedMu.Lock()
-	if currentSpeed > m.speedPeak && now.Sub(m.speedStartMon) >= time.Second {
-		m.speedPeak = currentSpeed
-		m.speedPeakAt = now
-	}
-	peak := m.speedPeak
-	var peakAt string
-	if !m.speedPeakAt.IsZero() {
-		peakAt = m.speedPeakAt.UTC().Format(time.RFC3339)
-	}
-	m.speedMu.Unlock()
-
 	return StatsSnapshot{
 		ActiveWorkers: active,
 		MaxWorkers:    m.maxParallel,
 		QueuedTasks:   queued,
 		CurrentSpeed:  currentSpeed,
-		PeakSpeed:     peak,
-		PeakAt:        peakAt,
 	}
 }
 
@@ -1398,52 +1369,79 @@ func MaskCookieInHeaders(h map[string]string) map[string]string {
 	return out
 }
 
-// ListVideoFiles 扫描下载目录里的视频文件
-// 带 5s TTL 缓存：避免前端高频轮询时每次都全盘 Walk（armv7l 上百毫秒级 IO）
-func (m *TaskManager) ListVideoFiles() []map[string]interface{} {
-	m.listCacheMu.Lock()
-	if time.Since(m.listCacheAt) < listCacheTTL && m.listCacheVideos != nil {
-		cached := m.listCacheVideos
-		m.listCacheMu.Unlock()
-		return cached
+// videoExts 音频提取支持的视频/音频扩展名
+var videoExts = map[string]bool{".mp4": true, ".ts": true, ".mkv": true, ".m4a": true, ".avi": true}
+
+// BrowseDir 浏览下载目录下的子目录与视频文件（音频提取手动选择用）。
+// rel 为相对 downloadDir 的路径，"" 表示下载目录根；内部做防目录遍历校验。
+// 不走 TTL 缓存：浏览需要实时反映当前目录内容。
+func (m *TaskManager) BrowseDir(rel string) ([]string, []map[string]interface{}, error) {
+	rel = strings.TrimSpace(strings.ReplaceAll(rel, "\\", "/"))
+	rel = strings.Trim(rel, "/")
+	// 严格校验：路径里不允许出现 .. 段（防目录遍历，直接拒绝而非静默过滤）
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == ".." {
+			return nil, nil, fmt.Errorf("路径不允许包含 ..")
+		}
 	}
-	m.listCacheMu.Unlock()
+	// 逐段过滤（空段 / . 段）
+	parts := strings.Split(rel, "/")
+	clean := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || seg == "." {
+			continue
+		}
+		clean = append(clean, seg)
+	}
+	root := m.downloadDir
+	if len(clean) > 0 {
+		root = filepath.Join(m.downloadDir, filepath.Join(clean...))
+	}
+	// 双保险：最终路径必须在 downloadDir 内
+	if r, err := filepath.Rel(m.downloadDir, root); err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+		return nil, nil, fmt.Errorf("路径超出下载目录范围")
+	}
 
-	videos := []map[string]interface{}{}
-	videoExt := map[string]bool{".mp4": true, ".ts": true, ".mkv": true, ".m4a": true, ".avi": true}
-	err := filepath.Walk(m.downloadDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, nil, fmt.Errorf("无法读取目录: %w", err)
+	}
+	dirs := []string{}
+	files := []map[string]interface{}{}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
 		}
-		if info.IsDir() {
-			return nil
+		if e.IsDir() {
+			dirs = append(dirs, name)
+			continue
 		}
-		if strings.HasPrefix(info.Name(), ".") {
-			return nil
+		ext := strings.ToLower(filepath.Ext(name))
+		if !videoExts[ext] {
+			continue
 		}
-		ext := strings.ToLower(filepath.Ext(info.Name()))
-		if !videoExt[ext] {
-			return nil
+		relPath := strings.Join(append(clean, name), "/")
+		size := int64(0)
+		if info, err := e.Info(); err == nil {
+			size = info.Size()
 		}
-		rel, _ := filepath.Rel(m.downloadDir, path)
-		videos = append(videos, map[string]interface{}{
-			"name": info.Name(),
-			"path": strings.ReplaceAll(rel, "\\", "/"),
-			"size": info.Size(),
+		files = append(files, map[string]interface{}{
+			"name": name,
+			"path": relPath,
+			"size": size,
 		})
-		return nil
+	}
+	sort.Strings(dirs)
+	sort.Slice(files, func(i, j int) bool {
+		return files[i]["name"].(string) < files[j]["name"].(string)
 	})
-	_ = err
-
-	m.listCacheMu.Lock()
-	m.listCacheVideos = videos
-	m.listCacheAt = time.Now()
-	m.listCacheMu.Unlock()
-	return videos
+	return dirs, files, nil
 }
 
 // ListFolders 扫描一层 + 二层子目录
-// 与 ListVideoFiles 共享 5s TTL 缓存。
+// 与本地合并文件夹缓存共享 5s TTL 缓存。
 func (m *TaskManager) ListFolders() []string {
 	m.listCacheMu.Lock()
 	if time.Since(m.listCacheAt) < listCacheTTL && m.listCacheFolds != nil {

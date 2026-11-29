@@ -83,7 +83,7 @@ func (s *Server) routes() {
 
 	// 文件浏览
 	s.mux.HandleFunc("/api/folders", s.withAuth(s.foldersHandler))
-	s.mux.HandleFunc("/api/video_files", s.withAuth(s.videoFilesHandler))
+	s.mux.HandleFunc("/api/browse", s.withAuth(s.browseHandler))
 
 	// 创建下载任务（与 Flask /down 完全兼容）
 	s.mux.HandleFunc("/down", s.withAuth(s.downHandler))
@@ -389,10 +389,19 @@ func (s *Server) foldersHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// videoFilesHandler GET /api/video_files
-func (s *Server) videoFilesHandler(w http.ResponseWriter, r *http.Request) {
+// browseHandler GET /api/browse?dir=<相对 downloads 的路径>
+// 返回指定目录下的子目录与视频文件，供音频提取手动浏览选择（可多选）。
+func (s *Server) browseHandler(w http.ResponseWriter, r *http.Request) {
+	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
+	dirs, files, err := s.tm.BrowseDir(dir)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"videos": s.tm.ListVideoFiles(),
+		"dir":   dir,
+		"dirs":  dirs,
+		"files": files,
 	})
 }
 

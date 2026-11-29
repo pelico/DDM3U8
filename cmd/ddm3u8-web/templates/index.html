@@ -156,7 +156,6 @@
             color: var(--primary);
             font-weight: 650;
         }
-        .status-dock-item .num.peak { color: var(--warning); }
         .status-dock-item .num.idle { color: var(--muted); }
         .status-dock-item.dock-settings {
             background: none; border: none; border-right: 1px solid var(--border);
@@ -719,20 +718,14 @@
                         <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V6l10-2v14"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></span>
                         音频提取
                     </h3>
-                    <p class="tool-desc">扫描下载目录中的视频，批量转换为 m4a 音频</p>
-                    <div class="tool-actions" style="margin-bottom:12px;">
-                        <button type="button" class="btn btn-main" onclick="loadVideoFiles()" id="scanVideoBtn">扫描视频文件</button>
-                        <button type="button" class="btn btn-success" onclick="batchAudioExtract()" id="extractAudioBtn" disabled>提取选中音频</button>
+                    <p class="tool-desc">浏览下载目录，手动选择视频文件转换为 m4a 音频（可多选）</p>
+                    <div class="tool-actions">
+                        <button type="button" class="btn btn-main" onclick="openBrowseModal()" id="browseVideoBtn" style="flex:1;">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px;flex-shrink:0;"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                            浏览目录选择视频
+                        </button>
                     </div>
-                    <div id="videoFileList" style="display: none;">
-                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-                            <label style="font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px;">
-                                <input type="checkbox" id="selectAllVideos" onchange="toggleSelectAllVideos()" class="checkbox"> 全选
-                            </label>
-                            <span id="selectedVideoCount" style="font-size: 12px; color: var(--faint);">已选择 0 个</span>
-                        </div>
-                        <div id="videoFileContainer" style="max-height: 300px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2);"></div>
-                    </div>
+                    <div id="browseSelectionInfo" style="font-size:12px; color:var(--faint); display:none; margin-top:8px;"></div>
                 </div>
             </div>
         </div>
@@ -750,6 +743,30 @@
         </div>
     </div>
 
+    <!-- 浏览目录选择视频（音频提取）弹窗 -->
+    <div id="browseModal" class="modal">
+        <div class="modal-content">
+            <span class="close-btn" onclick="closeBrowseModal()">&times;</span>
+            <h3 style="margin-top:0; padding-bottom:12px; border-bottom:1px solid var(--border); font-size:15px; font-weight:650;">选择要转换的视频文件</h3>
+            <div style="display:flex; align-items:center; gap:8px; margin-top:12px;">
+                <button type="button" id="browseUpBtn" class="btn btn-secondary" style="padding:6px 12px; font-size:12.5px;" onclick="browseUp()">⬆ 上级</button>
+                <div id="browseCrumb" style="flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12.5px; color:var(--muted); font-family:'Cascadia Mono','SF Mono',Consolas,monospace;">/</div>
+            </div>
+            <div id="browseList" style="margin-top:10px; max-height:46vh; overflow-y:auto; border:1px solid var(--border); border-radius:10px; background:var(--surface-2);">
+                <div style="text-align:center; padding:20px; color:var(--faint);">正在加载...</div>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-top:12px; gap:10px;">
+                <label style="font-size:13px; color:var(--muted); display:flex; align-items:center; gap:6px;">
+                    <input type="checkbox" id="browseSelectAll" onchange="browseToggleAll(this.checked)" class="checkbox"> 全选本目录
+                </label>
+                <div style="display:flex; align-items:center; gap:10px;">
+                    <span id="browseSelectedCount" style="font-size:12px; color:var(--faint);">已选 0 个</span>
+                    <button type="button" class="btn btn-success" id="browseExtractBtn" onclick="confirmBrowseExtract()" disabled>提取选中音频</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- 底部悬浮状态条：图标 + 数字，实时显示运行/排队/速度/峰值；齿轮可设并发数。独立于页面滚动 -->
     <div class="status-dock" id="statusDock" role="status" aria-live="polite">
         <span class="status-dock-item" title="正在下载/合并/转换的任务数 / 并发上限">
@@ -763,10 +780,6 @@
         <span class="status-dock-item" title="所有任务合计的当前下载速度（30s 滑动窗口）">
             <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span>
             <span class="num" id="dockSpeed">0 B/s</span>
-        </span>
-        <span class="status-dock-item" title="本进程启动以来的最高瞬时速度">
-            <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
-            <span class="num peak" id="dockPeak">0 B/s</span>
         </span>
         <button type="button" class="status-dock-item dock-settings" id="dockSettings" title="下载设置（并发数 / 限速）" onclick="openMpModal()">
             <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span>
@@ -844,7 +857,6 @@
                 document.getElementById('dockMax').textContent = s.max_workers || 0;
                 document.getElementById('dockQueued').textContent = s.queued_tasks || 0;
                 document.getElementById('dockSpeed').textContent = formatBytes(s.current_speed || 0) + '/s';
-                document.getElementById('dockPeak').textContent = formatBytes(s.peak_speed || 0) + '/s';
                 // 没在跑的时候速度数字变灰
                 document.getElementById('dockSpeed').classList.toggle('idle', !(s.current_speed > 0));
             } catch (e) {
@@ -879,7 +891,10 @@
         let refreshTimer = null;
         let isScrolling = false;
         let scrollTimeout = null;
-        let selectedVideoFiles = new Set();
+        // 音频提取：浏览目录选择（跨目录保留已选）
+        let browseDir = '';                    // 当前浏览目录（相对 downloads，'' = 根）
+        let browseLoading = false;
+        const browseSelected = new Map();      // path -> {name, size}
 
         // 任务状态筛选
         const ACTIVE_STATUSES = ['下载中', '合并中', '转换中', '等待FFmpeg'];
@@ -908,7 +923,6 @@
         document.querySelectorAll('.filter-chip').forEach(c => {
             c.addEventListener('click', () => setFilter(c.dataset.filter));
         });
-        let videoFilesData = [];
         const ACTIVE_REFRESH_INTERVAL = 2000;
         const IDLE_REFRESH_INTERVAL = 10000;
 
@@ -1189,6 +1203,7 @@
         window.onclick = function(event) {
             if (event.target == document.getElementById('folderModal')) closeFolderModal();
             if (event.target == document.getElementById('mpModal')) closeMpModal();
+            if (event.target == document.getElementById('browseModal')) closeBrowseModal();
         }
 
         // ============ 下载设置（并发数 + 全局限速） ============
@@ -1561,112 +1576,133 @@
             return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
         }
 
-        async function loadVideoFiles() {
-            const btn = document.getElementById('scanVideoBtn');
-            btn.disabled = true;
-            btn.textContent = '🔍 扫描中...';
+        // ============ 音频提取：浏览目录选择视频 ============
+        function openBrowseModal() {
+            document.getElementById('browseModal').style.display = 'block';
+            browseDir = '';
+            loadBrowseDir();
+        }
+
+        function closeBrowseModal() {
+            document.getElementById('browseModal').style.display = 'none';
+        }
+
+        async function loadBrowseDir() {
+            if (browseLoading) return;
+            browseLoading = true;
+            const list = document.getElementById('browseList');
+            list.innerHTML = '<div style="text-align:center; padding:20px; color:var(--faint);">正在加载...</div>';
+            document.getElementById('browseUpBtn').disabled = browseDir === '';
+            document.getElementById('browseCrumb').textContent = '/' + browseDir;
             try {
-                const response = await apiFetch('/api/video_files');
-                const data = await response.json();
-                videoFilesData = data.videos || [];
-                selectedVideoFiles.clear();
-                document.getElementById('selectAllVideos').checked = false;
-
-                const container = document.getElementById('videoFileContainer');
-                const listDiv = document.getElementById('videoFileList');
-
-                if (videoFilesData.length === 0) {
-                    container.innerHTML = '<div style="text-align:center; padding:20px; color:var(--faint); font-size:13px;">未找到任何视频文件</div>';
-                    listDiv.style.display = 'block';
-                    updateSelectedVideoCount();
-                    return;
-                }
-
-                container.innerHTML = '';
-                videoFilesData.forEach((file, idx) => {
-                    const item = document.createElement('div');
-                    item.className = 'video-file-item';
-                    item.dataset.idx = idx;
-                    item.innerHTML = `
-                        <input type="checkbox" class="checkbox video-checkbox" data-idx="${idx}" onchange="toggleVideoFileCheckbox(${idx}, this)" onclick="event.stopPropagation()">
-                        <div style="flex:1; min-width:0;" onclick="toggleVideoFileByClick(${idx})">
-                            <div class="video-file-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</div>
-                            ${file.path.includes('/') ? `<div class="video-file-path">${escapeHtml(file.path)}</div>` : ''}
-                        </div>
-                        <div class="video-file-size" onclick="event.stopPropagation()">${formatFileSize(file.size)}</div>
-                    `;
-                    item.onclick = function(e) {
-                        if (e.target.type !== 'checkbox') toggleVideoFileByClick(idx);
-                    };
-                    container.appendChild(item);
-                });
-
-                listDiv.style.display = 'block';
-                updateSelectedVideoCount();
-                showToast(`扫描到 ${videoFilesData.length} 个视频文件`, 'info');
+                const resp = await apiFetch('/api/browse?dir=' + encodeURIComponent(browseDir));
+                const data = await resp.json();
+                renderBrowse(data.dirs || [], data.files || []);
             } catch (err) {
-                showToast(err.message || '扫描视频文件失败', 'error');
+                list.innerHTML = '';
+                const errDiv = document.createElement('div');
+                errDiv.style.cssText = 'text-align:center; color:var(--danger); padding:20px;';
+                errDiv.textContent = err.message || '读取目录失败';
+                list.appendChild(errDiv);
             } finally {
-                btn.disabled = false;
-                btn.textContent = '📂 扫描视频文件';
+                browseLoading = false;
             }
         }
 
-        function toggleVideoFileByClick(idx) {
-            const cb = document.querySelector(`.video-checkbox[data-idx="${idx}"]`);
-            if (cb) {
-                cb.checked = !cb.checked;
-                toggleVideoFileCheckbox(idx, cb);
+        function renderBrowse(dirs, files) {
+            const list = document.getElementById('browseList');
+            list.innerHTML = '';
+            if (dirs.length === 0 && files.length === 0) {
+                const empty = document.createElement('div');
+                empty.style.cssText = 'text-align:center; color:var(--faint); padding:20px; font-size:13px;';
+                empty.textContent = '此目录下没有子目录或视频文件';
+                list.appendChild(empty);
             }
-        }
-
-        function toggleVideoFileCheckbox(idx, checkbox) {
-            const item = checkbox.closest('.video-file-item');
-            if (checkbox.checked) {
-                selectedVideoFiles.add(idx);
-                if (item) item.classList.add('selected');
-            } else {
-                selectedVideoFiles.delete(idx);
-                if (item) item.classList.remove('selected');
-            }
-            const total = document.querySelectorAll('.video-checkbox').length;
-            const allChecked = total > 0 && total === selectedVideoFiles.size;
-            document.getElementById('selectAllVideos').checked = allChecked;
-            updateSelectedVideoCount();
-        }
-
-        function toggleSelectAllVideos() {
-            const isChecked = document.getElementById('selectAllVideos').checked;
-            document.querySelectorAll('.video-checkbox').forEach(cb => {
-                cb.checked = isChecked;
-                const idx = parseInt(cb.dataset.idx);
-                const item = cb.closest('.video-file-item');
-                if (isChecked) {
-                    selectedVideoFiles.add(idx);
-                    if (item) item.classList.add('selected');
-                } else {
-                    selectedVideoFiles.delete(idx);
-                    if (item) item.classList.remove('selected');
-                }
+            dirs.forEach(d => {
+                const item = document.createElement('div');
+                item.className = 'folder-item';
+                item.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(d)}</span>`;
+                item.onclick = () => { browseDir = browseDir ? browseDir + '/' + d : d; loadBrowseDir(); };
+                list.appendChild(item);
             });
-            updateSelectedVideoCount();
+            files.forEach(f => {
+                const checked = browseSelected.has(f.path);
+                const item = document.createElement('div');
+                item.className = 'video-file-item' + (checked ? ' selected' : '');
+                item.innerHTML = `
+                    <input type="checkbox" class="checkbox browse-file-checkbox" data-path="${escapeHtml(f.path)}" ${checked ? 'checked' : ''} onclick="event.stopPropagation()">
+                    <div class="video-file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
+                    <div class="video-file-size">${formatFileSize(f.size)}</div>
+                `;
+                item.onclick = function(e) {
+                    if (e.target.type === 'checkbox') return;
+                    const cb = item.querySelector('.browse-file-checkbox');
+                    cb.checked = !cb.checked;
+                    browseToggleFile(f.path, cb.checked, f, item);
+                };
+                item.querySelector('.browse-file-checkbox').addEventListener('change', function() {
+                    browseToggleFile(f.path, this.checked, f, item);
+                });
+                list.appendChild(item);
+            });
+            updateBrowseCount();
         }
 
-        function updateSelectedVideoCount() {
-            const count = selectedVideoFiles.size;
-            document.getElementById('selectedVideoCount').textContent = `已选择 ${count} 个`;
-            document.getElementById('extractAudioBtn').disabled = count === 0;
-        }
-
-        async function batchAudioExtract() {
-            if (selectedVideoFiles.size === 0) {
-                showToast('请先选择要转换的视频文件', 'warning');
-                return;
+        function browseToggleFile(path, checked, meta, itemEl) {
+            if (checked) {
+                browseSelected.set(path, { path, name: meta.name, size: meta.size });
+                if (itemEl) itemEl.classList.add('selected');
+            } else {
+                browseSelected.delete(path);
+                if (itemEl) itemEl.classList.remove('selected');
             }
-            const files = Array.from(selectedVideoFiles).map(idx => ({
-                path: videoFilesData[idx].path
-            }));
-            const btn = document.getElementById('extractAudioBtn');
+            updateBrowseCount();
+        }
+
+        function browseToggleAll(checked) {
+            const boxes = document.querySelectorAll('.browse-file-checkbox');
+            boxes.forEach(cb => {
+                const path = cb.dataset.path;
+                if (checked && !browseSelected.has(path)) {
+                    // 从当前目录渲染数据里找回 meta
+                    const name = path.split('/').pop();
+                    browseSelected.set(path, { path, name, size: 0 });
+                } else if (!checked) {
+                    browseSelected.delete(path);
+                }
+                cb.checked = checked;
+                cb.closest('.video-file-item').classList.toggle('selected', checked);
+            });
+            updateBrowseCount();
+        }
+
+        function browseUp() {
+            if (!browseDir) return;
+            const idx = browseDir.lastIndexOf('/');
+            browseDir = idx > 0 ? browseDir.slice(0, idx) : '';
+            loadBrowseDir();
+        }
+
+        function updateBrowseCount() {
+            const n = browseSelected.size;
+            document.getElementById('browseSelectedCount').textContent = `已选 ${n} 个`;
+            document.getElementById('browseExtractBtn').disabled = n === 0;
+            // 卡片上的选择提示
+            const info = document.getElementById('browseSelectionInfo');
+            if (n > 0) {
+                info.style.display = 'block';
+                const names = Array.from(browseSelected.values()).map(f => f.name);
+                const show = names.length <= 2 ? names.join('、') : names.slice(0, 2).join('、') + ` 等 ${names.length} 个`;
+                info.textContent = '已选择: ' + show;
+            } else {
+                info.style.display = 'none';
+            }
+        }
+
+        async function confirmBrowseExtract() {
+            if (browseSelected.size === 0) return;
+            const files = Array.from(browseSelected.values()).map(f => ({ path: f.path }));
+            const btn = document.getElementById('browseExtractBtn');
             btn.disabled = true;
             btn.textContent = '⏳ 提交中...';
             try {
@@ -1677,17 +1713,15 @@
                 });
                 const data = await response.json().catch(() => ({}));
                 showToast(data.message || `已创建 ${files.length} 个转换任务`);
-                selectedVideoFiles.clear();
-                document.getElementById('selectAllVideos').checked = false;
-                document.querySelectorAll('.video-checkbox').forEach(cb => { cb.checked = false; });
-                document.querySelectorAll('.video-file-item').forEach(item => item.classList.remove('selected'));
-                updateSelectedVideoCount();
+                browseSelected.clear();
+                updateBrowseCount();
+                closeBrowseModal();
                 refreshTasks(true);
             } catch (err) {
                 showToast(err.message || '创建音频提取任务失败', 'error');
             } finally {
                 btn.disabled = false;
-                btn.textContent = '🎵 提取选中音频';
+                btn.textContent = '提取选中音频';
             }
         }
 
