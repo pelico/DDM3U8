@@ -319,7 +319,7 @@
         [data-theme="dark"] .btn-main:hover:not(:disabled),
         [data-theme="dark"] .btn-success:hover:not(:disabled) { box-shadow: none; }
         .btn-full { width: 100%; }
-        .btn-group { display: flex; gap: 7px; flex-wrap: wrap; }
+        .btn-group { display: flex; gap: 7px; flex-wrap: nowrap; white-space: nowrap; }
 
         /* ---------- 工具操作区 ---------- */
         .tools-block { margin-top: 4px; }
@@ -348,20 +348,25 @@
         tbody tr:hover td { background: var(--surface-2); }
         .select-col { width: 34px; }
         .progress-col { width: 330px; min-width: 240px; }
-        .status-action-col { width: 210px; }
-        .name-cell { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .status-action-col { width: 250px; }
+        .name-cell { max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         /* 桌面端任务名列也放宽，否则文件名容易截断 */
         @media (min-width: 1100px) {
-            .name-cell { max-width: 380px; }
-            .progress-col { width: 400px; }
+            .name-cell { max-width: 420px; }
+            .progress-col { width: 380px; }
         }
         @media (min-width: 1600px) {
-            .name-cell { max-width: 480px; }
-            .progress-col { width: 460px; }
+            .name-cell { max-width: 520px; }
+            .progress-col { width: 440px; }
         }
         .checkbox { width: 16px; height: 16px; cursor: pointer; accent-color: var(--primary); }
         .status-action-cell { vertical-align: middle; }
-        .status-action-wrapper { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+        /* 桌面端按钮一行排开不换行（列宽已放大）；手机端媒体查询里放开 wrap */
+        .status-action-wrapper { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; }
+        @media (max-width: 720px) {
+            .status-action-wrapper { flex-wrap: wrap; }
+            .btn-group { flex-wrap: wrap; white-space: normal; }
+        }
 
         .status {
             display: inline-flex; align-items: center; gap: 6px;
@@ -771,10 +776,10 @@
 
     <!-- 点播播放弹窗（Plyr：倍速 / 快进 / 进度条拖动 / 全屏） -->
     <div id="playerModal" class="modal">
-        <div class="modal-content" style="max-width:760px; padding:16px;">
+        <div class="modal-content" style="max-width:min(960px, 94vw); padding:16px;">
             <span class="close-btn" onclick="closePlayer()">&times;</span>
             <div id="playerTitle" style="margin:0 24px 12px 0; padding-bottom:10px; border-bottom:1px solid var(--border); font-size:14px; font-weight:650; word-break:break-all; line-height:1.4;"></div>
-            <video id="playerVideo" playsinline controls style="width:100%; border-radius:10px; background:#000;"></video>
+            <video id="playerVideo" playsinline controls style="width:100%; aspect-ratio:16/9; height:auto; border-radius:10px; background:#000;"></video>
             <div id="playerHint" style="display:none; margin-top:10px; font-size:12.5px; color:var(--muted); line-height:1.6;"></div>
         </div>
     </div>
@@ -853,15 +858,18 @@
         }
 
         // ============ 状态条（status dock）轮询 ============
-        // 独立于 /api/tasks，每 1.5s 拉一次 /api/stats，开销很小（不返回 tasks）
-        // 任何空闲/错误状态都能正确显示数字——包括 0
-        const STATS_REFRESH_INTERVAL = 1500;
+        // 独立于 /api/tasks 拉取 /api/stats（开销很小，不返回 tasks）。
+        // 间隔自适应：有任务在跑（worker/队列 > 0）3s，空闲 10s——
+        // 空闲时数字不会变，没必要高频轮询；与 tasks 的 2s/10s 节奏基本对齐。
+        const STATS_ACTIVE_INTERVAL = 3000;
+        const STATS_IDLE_INTERVAL = 10000;
         let statsInFlight = false;
         let statsTimer = null;
         async function refreshStats() {
             if (document.hidden) return;
             if (statsInFlight) return;
             statsInFlight = true;
+            let interval = STATS_IDLE_INTERVAL;
             try {
                 const resp = await apiFetch('/api/stats');
                 const s = await resp.json();
@@ -871,12 +879,14 @@
                 document.getElementById('dockSpeed').textContent = formatBytes(s.current_speed || 0) + '/s';
                 // 没在跑的时候速度数字变灰
                 document.getElementById('dockSpeed').classList.toggle('idle', !(s.current_speed > 0));
+                // 有任务在跑（或队列有任务）用活跃间隔，否则降频
+                interval = (s.active_workers > 0 || s.queued_tasks > 0) ? STATS_ACTIVE_INTERVAL : STATS_IDLE_INTERVAL;
             } catch (e) {
                 // 网络异常不刷数字，保持上一次值
             } finally {
                 statsInFlight = false;
                 if (statsTimer) clearTimeout(statsTimer);
-                statsTimer = setTimeout(refreshStats, STATS_REFRESH_INTERVAL);
+                statsTimer = setTimeout(refreshStats, interval);
             }
         }
         refreshStats();
@@ -1302,6 +1312,20 @@
 
             const src = '/api/stream/' + encodeURIComponent(id) + '/playlist.m3u8';
             destroyHls();
+            // 预检清单：代理拉不到源站清单（网络差/源站挂了）时直接显示后端错误，
+            // 避免 hls.js 黑屏静默失败没反馈
+            try {
+                const pre = await apiFetch(src);
+                if (!pre.ok) {
+                    let msg = '拉取播放列表失败';
+                    try { msg = (await pre.json()).error || msg; } catch (e) {}
+                    throw new Error(msg);
+                }
+            } catch (err) {
+                showToast('在线播放失败: ' + err.message, 'error');
+                closePlayer();
+                return;
+            }
             if (el.canPlayType('application/vnd.apple.mpegurl')) {
                 // iOS Safari：原生 HLS 支持，src 直接填
                 el.src = src;
@@ -1675,7 +1699,7 @@
                     // 未完成任务（非合并/转换流程、非音频任务）提供在线播：
                     // 已下载的分片直接播，缺的边下边播顺便落盘缓存
                     if (!['已完成', '完成(强合)', '完成(音频)', '合并中', '等待FFmpeg', '转换中'].includes(t.status) && !t.audio_target) {
-                        btns += `<button class="btn btn-sm btn-secondary" data-task-id="${safeId}" onclick="playStream(this.dataset.taskId)" style="margin-left:6px;">▶ 在线播</button>`;
+                        btns += `<button class="btn btn-sm btn-secondary" data-task-id="${safeId}" onclick="playStream(this.dataset.taskId)">▶ 在线播</button>`;
                     }
 
                     html += `

@@ -219,9 +219,13 @@ func (s *Server) streamPlaylist(w http.ResponseWriter, r *http.Request, id strin
 	if pl.IsLive {
 		b.WriteString("#EXT-X-PLAYLIST-TYPE:EVENT\n")
 	}
-	for _, seg := range pl.Segments {
+	// 分片 URI 用数组下标（0..N-1，与下面 MEDIA-SEQUENCE:0 自洽），
+	// 不能用 seg.Index——parser 会把 segIndex 初始化为 EXT-X-MEDIA-SEQUENCE 的值，
+	// 很多 CDN 的 VOD 清单从 1 开始甚至更大，用它当 URI 序号会导致
+	// hls.js 请求与 Segments 下标错位（第一分片丢失/整段播不出来）。
+	for i, seg := range pl.Segments {
 		fmt.Fprintf(&b, "#EXTINF:%.3f,\n", seg.Duration)
-		fmt.Fprintf(&b, "/api/stream/%s/seg/%d\n", id, seg.Index)
+		fmt.Fprintf(&b, "/api/stream/%s/seg/%d\n", id, i)
 	}
 	if !pl.IsLive {
 		b.WriteString("#EXT-X-ENDLIST\n")
@@ -274,7 +278,10 @@ func (s *Server) streamSeg(w http.ResponseWriter, r *http.Request, id string, in
 	}
 	seg := pl.Segments[idx]
 
-	segPath := filepath.Join(info.TempDir, fmt.Sprintf("seg_%05d.ts", idx))
+	// 磁盘缓存名与下载器一致用 seg.Index（parser 以 MEDIA-SEQUENCE 为起点编号），
+	// 在线播看过的分片才能被正式下载的断点续传直接复用；
+	// URL 序号（数组下标）与磁盘名解耦，仅在本函数内映射。
+	segPath := filepath.Join(info.TempDir, fmt.Sprintf("seg_%05d.ts", seg.Index))
 	// 1) 缓存命中（下载器下过 / 在线播缓存过）→ 直接 serve
 	if fi, err := os.Stat(segPath); err == nil && fi.Size() > 0 {
 		http.ServeFile(w, r, segPath)
@@ -283,7 +290,7 @@ func (s *Server) streamSeg(w http.ResponseWriter, r *http.Request, id string, in
 
 	// 2) byte-range 分片：一个物理文件切多段，缓存键复杂，直接透传不解密不落盘
 	if seg.ByteRange != nil {
-		data, err := st.client.FetchSegment(r.Context(), seg.URI, seg.ByteRange, nil, nil, idx)
+		data, err := st.client.FetchSegment(r.Context(), seg.URI, seg.ByteRange, nil, nil, seg.Index)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "拉取分片失败: " + err.Error()})
 			return
@@ -305,7 +312,7 @@ func (s *Server) streamSeg(w http.ResponseWriter, r *http.Request, id string, in
 			fixedIV = iv
 		}
 	}
-	data, err := st.client.FetchSegment(r.Context(), seg.URI, nil, block, fixedIV, idx)
+	data, err := st.client.FetchSegment(r.Context(), seg.URI, nil, block, fixedIV, seg.Index)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "拉取分片失败: " + err.Error()})
 		return
