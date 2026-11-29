@@ -320,6 +320,16 @@ func (s *Server) taskActionHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// DELETE 动作：等同 POST action=delete（REST 语义；此前 DELETE 会静默返回 200 空响应）
+	if r.Method == http.MethodDelete {
+		if s.tm.Delete(id) {
+			w.WriteHeader(http.StatusOK)
+		} else {
+			http.Error(w, "cannot delete", http.StatusBadRequest)
+		}
+		return
+	}
+
 	// POST 动作
 	if r.Method == http.MethodPost {
 		var body struct {
@@ -369,6 +379,9 @@ func (s *Server) taskActionHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+
+	// 其余方法（GET/PUT 等）此前会静默返回 200 空响应，显式 405
+	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 }
 
 // clearHandler POST /api/clear 清除所有非活跃任务

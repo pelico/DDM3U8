@@ -186,6 +186,15 @@ func (d *Downloader) recordSpeed(segBytes int64) float64 {
 	d.speedMu.Lock()
 	defer d.speedMu.Unlock()
 	d.speedWindow = append(d.speedWindow, speedSample{at: now, bytes: segBytes})
+	return d.computeSpeedLocked(now)
+}
+
+// computeSpeedLocked 基于当前滑动窗口计算速度（调用方已持有 speedMu）。
+// 分母用 now - 窗口首样本时间，而不是末样本时间：并发分片常在同一瞬间一齐
+// 完成，若用末样本时间，分母可能趋近 0，速度会被放大成 GB/s 级的假值；
+// now - 首样本时间则始终覆盖样本实际到达的时间跨度，停顿时速度自然衰减。
+// 分母另设 1s 下限兜底。窗口不足 2 个样本视为无速度。
+func (d *Downloader) computeSpeedLocked(now time.Time) float64 {
 	// 清理 30 秒前的样本
 	cutoff := now.Add(-30 * time.Second)
 	idx := 0
@@ -197,7 +206,6 @@ func (d *Downloader) recordSpeed(segBytes int64) float64 {
 	if idx > 0 {
 		d.speedWindow = d.speedWindow[idx:]
 	}
-	// 算窗口内总字节 / 总时长
 	if len(d.speedWindow) < 2 {
 		return 0
 	}
@@ -205,9 +213,9 @@ func (d *Downloader) recordSpeed(segBytes int64) float64 {
 	for _, s := range d.speedWindow {
 		total += s.bytes
 	}
-	dur := d.speedWindow[len(d.speedWindow)-1].at.Sub(d.speedWindow[0].at).Seconds()
-	if dur <= 0 {
-		return 0
+	dur := now.Sub(d.speedWindow[0].at).Seconds()
+	if dur < 1 {
+		dur = 1
 	}
 	return float64(total) / dur
 }
@@ -216,32 +224,10 @@ func (d *Downloader) recordSpeed(segBytes int64) float64 {
 // 供上层做全局速度聚合（如若干任务的速度求和）。返回与 recordSpeed
 // 相同的滑动窗口口径，从而保证单任务速度与全局速度单位一致。
 func (d *Downloader) InstantSpeedBps() float64 {
+	now := time.Now()
 	d.speedMu.Lock()
 	defer d.speedMu.Unlock()
-	now := time.Now()
-	// 清理 30 秒前的样本
-	cutoff := now.Add(-30 * time.Second)
-	idx := 0
-	for ; idx < len(d.speedWindow); idx++ {
-		if d.speedWindow[idx].at.After(cutoff) {
-			break
-		}
-	}
-	if idx > 0 {
-		d.speedWindow = d.speedWindow[idx:]
-	}
-	if len(d.speedWindow) < 2 {
-		return 0
-	}
-	var total int64
-	for _, s := range d.speedWindow {
-		total += s.bytes
-	}
-	dur := d.speedWindow[len(d.speedWindow)-1].at.Sub(d.speedWindow[0].at).Seconds()
-	if dur <= 0 {
-		return 0
-	}
-	return float64(total) / dur
+	return d.computeSpeedLocked(now)
 }
 
 // FormatBytes 把字节数格式化成人类可读大小（kB/MB/GB）
@@ -1278,6 +1264,7 @@ func hexVal(c byte) int {
 //   - block 复用（Run 入口 NewCipher 一次，所有分片共用）
 //   - 原地解密到原 data buffer，**节省 50% 内存峰值**（不再分配 dec 副本）
 //   - 截断 PKCS7 padding 后返回（data 切片头缩短，底层 backing array 不变）
+//
 // 非 16 字节对齐时原样返回 data（可能本来就是未加密或截断的尾部）。
 func aesDecryptInPlace(data []byte, block cipher.Block, iv []byte) ([]byte, error) {
 	if len(data) == 0 {
@@ -1310,19 +1297,20 @@ func aesDecryptInPlace(data []byte, block cipher.Block, iv []byte) ([]byte, erro
 //   - 满足 web 边下边播：-movflags +faststart 把 moov box 写到文件头，
 //     OpenList/h5ai 等 web 端播放器拿到文件就能起播（不需要下完）。
 //   - 内存控制三件套（arm64 512MB 可用 ~300MB 设备不 OOM）：
-//       -max_muxing_queue_size 64  // 限制 muxer packet queue（默认 INT_MAX → 几百 MB → 几十 MB）
-//       -threads 1                 // 单线程省线程栈和锁开销
-//       -movflags +faststart       // moov 在文件头（不可避免地需要 sample table，但 ~5MB 可控）
+//     -max_muxing_queue_size 64  // 限制 muxer packet queue（默认 INT_MAX → 几百 MB → 几十 MB）
+//     -threads 1                 // 单线程省线程栈和锁开销
+//     -movflags +faststart       // moov 在文件头（不可避免地需要 sample table，但 ~5MB 可控）
 //   - fMP4 (MapURI != "")：concat demuxer 第一行写 'file _init.mp4'，
 //     保留 init.mp4 的 moov/sidx 元数据，二进制拼接会破坏 fMP4 结构。
 //   - 纯 mpegts：concat demuxer 第一行直接是 seg_00000.ts，循环按 playlist 顺序追加。
+//
 // best-effort 模式：缺失的分片直接跳过（不填黑场占位），输出总时长会比源略短。
 //
 // 已知教训：
 //   - v0.3.19 漏了 -bsf:a aac_adtstoasc → "Malformed AAC bitstream detected"
 //   - v0.3.20 用 +empty_moov+frag_keyframe → web 端必须下载完整文件才能播
 //   - v0.3.20 之前用过 catSegments + 单文件 remux → 重复磁盘 IO（cat 一次写 _full.ts + remux 再读再写）
-//   本次统一为 concat demuxer + faststart 单次 IO，配合内存优化三件套满足全部约束。
+//     本次统一为 concat demuxer + faststart 单次 IO，配合内存优化三件套满足全部约束。
 func (d *Downloader) merge(ctx context.Context, p *m3u8.Playlist, output string) error {
 	// 现场诊断日志：让用户/我们立刻看到加密方式、格式、首个分片是否合法 mpegts
 	// 之前只看到"exit status 234"裸错码，加这几行能直接定位是哪种问题
@@ -1351,9 +1339,10 @@ func (d *Downloader) merge(ctx context.Context, p *m3u8.Playlist, output string)
 //   - 单次扫描 tempDir 生成 _concat.txt（fMP4 头部追加 _init.mp4 行）
 //   - ffmpeg 单次 IO 直灌 mp4：concat demuxer 按需逐段 open/read/close，O(1) 内存
 //   - 内存优化三件套（防止 arm64 512MB 设备 OOM）：
-//       -max_muxing_queue_size 64  限制 muxer packet queue（默认 INT_MAX → 几百 MB）
-//       -threads 1                 单线程，省线程栈和锁
-//       -movflags +faststart       moov 写到文件头（OpenList web 边下边播）
+//     -max_muxing_queue_size 64  限制 muxer packet queue（默认 INT_MAX → 几百 MB）
+//     -threads 1                 单线程，省线程栈和锁
+//     -movflags +faststart       moov 写到文件头（OpenList web 边下边播）
+//
 // 唯一代价：faststart 需要 sample table 全量在内存（~5MB，1800 分片），但 muxer queue
 // 限制后总峰值约 30-50MB（ffmpeg 进程基础开销），arm64 512MB 可用 ~300MB 完全够用。
 func (d *Downloader) runConcatMerge(ctx context.Context, p *m3u8.Playlist, output string, totalDur float64) (int, error) {

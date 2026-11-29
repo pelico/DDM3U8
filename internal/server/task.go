@@ -193,13 +193,17 @@ func (m *TaskManager) CreateWithDir(url, name string, headers map[string]string,
 
 // CreateWithDirEx 是 CreateWithDir 的完整版。
 //   - idemKey 非空时：若已有同 key 任务则直接复用，返回 (已有ID, false)，不新建；
+//   - URL 活跃去重：同 URL 已有活跃任务（排队/下载/合并/转换/暂停）时直接
+//     复用，返回 (已有ID, false)，不新建——对齐 Python 版"链接已存在活跃任务
+//     则跳过"的行为。网页前端不传 idempotency_key，靠这条挡住重复添加。
+//     失败/中断/完成/取消不算活跃，重新添加可正常新建（重试语义）。
 //   - paused=true 时：任务以"已暂停"入队且不触发调度，用户从网页点"恢复"才开始下载。
 //
 // 返回 (任务ID, 是否新建)。
 func (m *TaskManager) CreateWithDirEx(url, name string, headers map[string]string, downloadDir string, concurrency int, fingerprint, idemKey string, paused bool) (string, bool) {
-	// 幂等检查：持写锁查索引，命中则不新建
+	// 幂等 + URL 活跃去重：持写锁统一检查，命中则不新建
+	m.mu.Lock()
 	if idemKey != "" {
-		m.mu.Lock()
 		if existingID, ok := m.idemIndex[idemKey]; ok {
 			if _, still := m.tasks[existingID]; still {
 				m.mu.Unlock()
@@ -208,8 +212,19 @@ func (m *TaskManager) CreateWithDirEx(url, name string, headers map[string]strin
 			// 索引指向已删除的任务，清掉陈旧条目
 			delete(m.idemIndex, idemKey)
 		}
-		m.mu.Unlock()
 	}
+	for _, oid := range m.order {
+		ot := m.tasks[oid]
+		if ot == nil || ot.URL != url {
+			continue
+		}
+		switch ot.Status {
+		case StatusQueued, StatusDownload, StatusMerge, StatusConverting, StatusPaused, "等待FFmpeg", "已中断":
+			m.mu.Unlock()
+			return oid, false
+		}
+	}
+	m.mu.Unlock()
 
 	id := uuid.New().String()[:8]
 	ts := time.Now().Format("0102_150405")
@@ -1262,6 +1277,10 @@ type Snapshot struct {
 	TaskOrder     []string            `json:"task_order"`
 	ActiveWorkers int                 `json:"active_workers"`
 	MaxWorkers    int                 `json:"max_workers"`
+	// 以下字段与 StatsSnapshot 同义：并入 tasks 响应，前端一次轮询同时
+	// 喂任务列表和底部状态坞，省掉一半请求（/api/stats 仍保留供外部调用）
+	QueuedTasks  int     `json:"queued_tasks"`
+	CurrentSpeed float64 `json:"current_speed"`
 }
 
 // TaskView 是对外暴露的任务视图（去掉内部字段）
@@ -1305,11 +1324,20 @@ func (m *TaskManager) Snapshot() Snapshot {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	active := 0
+	queued := 0
+	var currentSpeed float64
 	tasksView := map[string]TaskView{}
 	for _, id := range m.order {
 		t := m.tasks[id]
 		if t.Status == StatusDownload || t.Status == StatusMerge {
 			active++
+		}
+		if t.Status == StatusQueued {
+			queued++
+		}
+		if (t.Status == StatusDownload || t.Status == StatusConverting) && t.dl != nil {
+			// 与 Stats() 同口径：活跃下载/转换任务瞬时速度求和
+			currentSpeed += t.dl.InstantSpeedBps()
 		}
 		v := TaskView{
 			ID:            t.ID,
@@ -1342,6 +1370,7 @@ func (m *TaskManager) Snapshot() Snapshot {
 	return Snapshot{
 		Tasks: tasksView, TaskOrder: append([]string(nil), m.order...),
 		ActiveWorkers: active, MaxWorkers: m.maxParallel,
+		QueuedTasks: queued, CurrentSpeed: currentSpeed,
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pelico/DDM3U8-go/internal/downloader"
@@ -32,6 +33,8 @@ import (
 //   - byte-range 分片（一个物理文件切多段）→ 直接透传不落盘（缓存键复杂，主流程少见）
 //   - AES-128：代理拉分片时解密（与下载器同一把 key 逻辑），重写后的 m3u8 删除
 //     EXT-X-KEY 行——hls.js 拿到的已是明文分片，不需要也不应该再解密
+//   - 预取：serve 完 seg n 后后台预热 n+1..n+2 进 temp 缓存，前向快进/拖动
+//     落点大概率已在磁盘上，seek 秒开；失败静默不影响正常拉取
 //   - 已完成的任务不允许在线播（temp 已清理，成品走 /api/media 点播）
 
 // segIndexRe 分片序号白名单：纯数字，杜绝路径注入
@@ -87,7 +90,16 @@ func (m *TaskManager) StreamTask(id string) (*streamTaskInfo, error) {
 // 同一任务多个播放器会话/多次分片请求复用 uTLS client 与解密 key。
 type streamState struct {
 	client   *downloader.StreamClient
-	playlist *m3u8.Playlist // 最近一次 media playlist（分片 URI/byte-range/加密信息）
+	playlist *m3u8.Playlist // 最近一次成功拉取的 media playlist
+
+	// playlist 拉取串行化（单飞）：并发请求排队等第一次拉取结果，避免
+	// 播放预检 + hls.js + 分片请求同时打到源站各拉一份清单
+	plMu        sync.Mutex
+	plFetchedAt time.Time // 最近一次成功拉取时间（live 最小重拉间隔用）
+
+	// 后台预取去重：正在预取的分片（数组下标）集合。
+	prefetchMu      sync.Mutex
+	prefetchRunning map[int]bool
 }
 
 // streamStateFor 取（或初始化）任务对应的 streamState。
@@ -109,40 +121,65 @@ func (s *Server) streamStateFor(id string, info *streamTaskInfo) (*streamState, 
 	if err := client.EnsureClient(); err != nil {
 		return nil, fmt.Errorf("初始化拉流客户端: %w", err)
 	}
-	st := &streamState{client: client}
+	st := &streamState{client: client, prefetchRunning: make(map[int]bool)}
 	s.streams[id] = st
 	return st, nil
 }
 
 // loadPlaylist 拉取（或复用）media playlist。
-// master → 选最高码率（与下载器行为一致）；live 流每次重新拉（清单在变化）。
+// master → 选最高码率（与下载器行为一致）；live 流定期重拉（清单在变化）。
+// 可靠性策略：
+//   - 单飞：同一任务的清单拉取串行化，并发请求排队后直接读缓存结果
+//   - 重试：失败重试最多 3 次（源站抖动时不至于直接给前端 502 黑屏）
+//   - live 降级：重拉失败时回退上一份清单继续播（宁可旧一拍也不黑屏）
 func (s *Server) loadPlaylist(st *streamState, info *streamTaskInfo) (*m3u8.Playlist, error) {
+	st.plMu.Lock()
+	defer st.plMu.Unlock()
 	if st.playlist != nil && !st.playlist.IsLive {
 		return st.playlist, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	pl, err := st.client.FetchPlaylist(ctx, info.URL)
-	if err != nil {
-		return nil, err
+	// live：清单短期内不会变，最小重拉间隔 3s，hls.js 轮询不至于次次打源站
+	if st.playlist != nil && time.Since(st.plFetchedAt) < 3*time.Second {
+		return st.playlist, nil
 	}
-	for pl.IsMaster && len(pl.Variants) > 0 {
-		best := pl.Variants[0]
-		for _, v := range pl.Variants[1:] {
-			if v.Bandwidth > best.Bandwidth {
-				best = v
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			// 退避重试：源站瞬时抖动（限流/断连）第二次基本都能过
+			time.Sleep(time.Duration(attempt) * 700 * time.Millisecond)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		pl, err := st.client.FetchPlaylist(ctx, info.URL)
+		if err == nil {
+			for pl.IsMaster && len(pl.Variants) > 0 {
+				best := pl.Variants[0]
+				for _, v := range pl.Variants[1:] {
+					if v.Bandwidth > best.Bandwidth {
+						best = v
+					}
+				}
+				pl, err = st.client.FetchPlaylist(ctx, best.URI)
+				if err != nil {
+					break
+				}
 			}
 		}
-		pl, err = st.client.FetchPlaylist(ctx, best.URI)
-		if err != nil {
-			return nil, err
+		cancel()
+		if err == nil && len(pl.Segments) > 0 {
+			st.playlist = pl
+			st.plFetchedAt = time.Now()
+			return pl, nil
+		}
+		if err == nil {
+			err = fmt.Errorf("播放列表中没有分片")
+		}
+		lastErr = err
+		// live 重拉失败：回退上一份清单，宁可内容旧一拍也不给前端 502
+		if st.playlist != nil && st.playlist.IsLive {
+			return st.playlist, nil
 		}
 	}
-	if len(pl.Segments) == 0 {
-		return nil, fmt.Errorf("播放列表中没有分片")
-	}
-	st.playlist = pl
-	return pl, nil
+	return nil, lastErr
 }
 
 // parseStreamPath 解析 /api/stream/{id}/{action} 路径
@@ -196,7 +233,7 @@ func (s *Server) streamHandler(w http.ResponseWriter, r *http.Request) {
 
 // streamPlaylist 输出本地化重写的 m3u8。
 // 重写规则：分片 URI → /api/stream/{id}/seg/{index}；EXT-X-KEY 行整行删除
-//（分片已由代理解密）；EXT-X-MAP URI → /api/stream/{id}/init；其余 EXT 行保留。
+// （分片已由代理解密）；EXT-X-MAP URI → /api/stream/{id}/init；其余 EXT 行保留。
 func (s *Server) streamPlaylist(w http.ResponseWriter, r *http.Request, id string, info *streamTaskInfo, st *streamState) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 GET"})
@@ -285,26 +322,32 @@ func (s *Server) streamSeg(w http.ResponseWriter, r *http.Request, id string, in
 	// 1) 缓存命中（下载器下过 / 在线播缓存过）→ 直接 serve
 	if fi, err := os.Stat(segPath); err == nil && fi.Size() > 0 {
 		http.ServeFile(w, r, segPath)
+		s.prefetchAhead(pl, info, st, idx)
 		return
 	}
 
-	// 2) byte-range 分片：一个物理文件切多段，缓存键复杂，直接透传不解密不落盘
+	// 2) miss：拉源站（带任务 headers/指纹）→ 解密 → 落盘
+	//（byte-range 分片一个物理文件切多段，缓存键复杂，helper 内直接透传不落盘）
+	data, err := s.fetchAndCacheSeg(st, pl, info, seg, segPath, r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "拉取分片失败: " + err.Error()})
+		return
+	}
 	if seg.ByteRange != nil {
-		data, err := st.client.FetchSegment(r.Context(), seg.URI, seg.ByteRange, nil, nil, seg.Index)
-		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "拉取分片失败: " + err.Error()})
-			return
-		}
 		w.Header().Set("Content-Type", "video/mp2t")
 		w.Write(data)
-		return
+	} else {
+		http.ServeFile(w, r, segPath)
 	}
+	s.prefetchAhead(pl, info, st, idx)
+}
 
-	// 3) miss：拉源站（带任务 headers/指纹）→ 解密 → .part 占位落盘 → rename
-	block, err := s.decryptBlockFor(st, pl, r.Context())
+// fetchAndCacheSeg 拉取单个分片（AES-128 时解密）并写磁盘缓存。
+// byte-range 分片返回原始数据不落盘。并发安全（StreamClient 内部保证）。
+func (s *Server) fetchAndCacheSeg(st *streamState, pl *m3u8.Playlist, info *streamTaskInfo, seg m3u8.Segment, segPath string, ctx context.Context) ([]byte, error) {
+	block, err := s.decryptBlockFor(st, pl, ctx)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "获取解密 key 失败: " + err.Error()})
-		return
+		return nil, fmt.Errorf("获取解密 key 失败: %w", err)
 	}
 	var fixedIV []byte
 	if pl.Encryption != nil && pl.Encryption.IV != "" {
@@ -312,17 +355,63 @@ func (s *Server) streamSeg(w http.ResponseWriter, r *http.Request, id string, in
 			fixedIV = iv
 		}
 	}
-	data, err := st.client.FetchSegment(r.Context(), seg.URI, nil, block, fixedIV, seg.Index)
+	data, err := st.client.FetchSegment(ctx, seg.URI, seg.ByteRange, block, fixedIV, seg.Index)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "拉取分片失败: " + err.Error()})
-		return
+		return nil, err
 	}
-
+	if seg.ByteRange != nil {
+		return data, nil
+	}
 	if err := writeSegFile(segPath, data); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "写缓存失败: " + err.Error()})
+		return nil, fmt.Errorf("写缓存失败: %w", err)
+	}
+	return data, nil
+}
+
+// prefetchDepth serve 完一个分片后向后预取的分片数：
+// 前向快进/拖动的落点大概率落在这 2 个分片里，命中磁盘缓存直接秒开。
+const prefetchDepth = 2
+
+// prefetchAhead 后台预取后续分片进 temp 缓存（serve 完 seg n 后预热 n+1..n+2）。
+// 去重：已在预取中的分片跳过；已缓存的分片跳过；byte-range 分片无法落盘，预取链终止。
+// 失败静默（预取只是预热，不影响的正常拉取）。
+// pl 由调用方传入（避免无锁读 st.playlist 与 loadPlaylist 写入产生数据竞争）。
+func (s *Server) prefetchAhead(pl *m3u8.Playlist, info *streamTaskInfo, st *streamState, servedIdx int) {
+	if pl == nil {
 		return
 	}
-	http.ServeFile(w, r, segPath)
+	for d := 1; d <= prefetchDepth; d++ {
+		next := servedIdx + d
+		if next >= len(pl.Segments) {
+			return
+		}
+		seg := pl.Segments[next]
+		if seg.ByteRange != nil {
+			return
+		}
+		segPath := filepath.Join(info.TempDir, fmt.Sprintf("seg_%05d.ts", seg.Index))
+		if fi, err := os.Stat(segPath); err == nil && fi.Size() > 0 {
+			continue
+		}
+		st.prefetchMu.Lock()
+		if st.prefetchRunning[next] {
+			st.prefetchMu.Unlock()
+			continue
+		}
+		st.prefetchRunning[next] = true
+		st.prefetchMu.Unlock()
+		go func(seg m3u8.Segment, idx int, segPath string) {
+			defer func() {
+				st.prefetchMu.Lock()
+				delete(st.prefetchRunning, idx)
+				st.prefetchMu.Unlock()
+			}()
+			// 与请求解耦的后台超时：慢源站上预取也不占用播放请求的生死
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			_, _ = s.fetchAndCacheSeg(st, pl, info, seg, segPath, ctx)
+		}(seg, next, segPath)
+	}
 }
 
 // decryptBlockFor 获取（并缓存）AES-128 解密 cipher；明文流返回 nil。

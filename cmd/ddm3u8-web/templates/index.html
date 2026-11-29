@@ -286,7 +286,17 @@
         .btn-ghost:hover:not(:disabled) { background: #e2e7ff; }
         .btn-secondary { background: var(--surface); color: var(--muted); border-color: var(--border-strong); }
         .btn-secondary:hover:not(:disabled) { background: var(--surface-2); color: var(--text); border-color: var(--border); }
-        .btn-sm { padding: 7px 11px; font-size: 12.5px; border-radius: 8px; gap: 5px; }
+        .btn-sm {
+            padding: 0 12px; height: 30px; font-size: 12.5px; border-radius: 8px; gap: 5px;
+            /* 固定高度 + 内联居中：所有小操作按钮（暂停/取消/在线播/恢复…）视觉尺寸统一 */
+            display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;
+        }
+        /* 在线播按钮双标签：桌面显示"▶ 在线播"，≤720px（手机）只留 ▶ 图标省宽度 */
+        .btn-play-inline .lbl-icon { display: none; }
+        @media (max-width: 720px) {
+            .btn-play-inline .lbl-full { display: none; }
+            .btn-play-inline .lbl-icon { display: inline; }
+        }
         /* 浅色主题下把彩色按钮改成淡彩/柔和风格（浅底+彩色文字+细边框），
            替代原来的实心深色实底，视觉更轻盈、避免整排显得深。
            同时覆盖 .btn 主按钮（下载/音频转换/缓存合并）与 .btn-sm 小操作按钮。
@@ -348,15 +358,13 @@
         tbody tr:hover td { background: var(--surface-2); }
         .select-col { width: 34px; }
         .progress-col { width: 330px; min-width: 240px; }
-        .status-action-col { width: 250px; }
-        .name-cell { max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        /* 桌面端任务名列也放宽，否则文件名容易截断 */
+        .status-action-col { width: 250px; min-width: 250px; }
+        /* 任务名列固定收窄：超长文件名省略号截断，title 悬停看全名 */
+        .name-cell { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         @media (min-width: 1100px) {
-            .name-cell { max-width: 420px; }
             .progress-col { width: 380px; }
         }
         @media (min-width: 1600px) {
-            .name-cell { max-width: 520px; }
             .progress-col { width: 440px; }
         }
         .checkbox { width: 16px; height: 16px; cursor: pointer; accent-color: var(--primary); }
@@ -372,6 +380,8 @@
             display: inline-flex; align-items: center; gap: 6px;
             font-size: 12px; font-weight: 600; line-height: 1;
             padding: 5px 10px; border-radius: 999px;
+            /* 状态徽章禁止文字换行、禁止被 flex 压缩，否则"下载中"会被挤成竖排 */
+            white-space: nowrap; flex-shrink: 0;
         }
         .status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
         .status-running { background: var(--primary-soft); color: var(--primary); }
@@ -498,11 +508,18 @@
 
         @media (max-width: 600px) {
             .container { padding: 14px 12px 40px; }
-            .topbar { padding: 16px 2px 18px; }
+            .topbar { padding: 10px 2px 12px; }
             .brand-title { font-size: 16px; }
-            .card { padding: 16px; border-radius: 12px; margin-bottom: 12px; }
-            .card-header { margin-bottom: 12px; padding-bottom: 12px; }
-            .field-row { flex-direction: column; gap: 12px; }
+            /* 手机端整体收紧留白：卡片/标题/表单间距压缩，把版面让给任务列表 */
+            .card { padding: 13px; border-radius: 12px; margin-bottom: 12px; }
+            .card-header { margin-bottom: 10px; padding-bottom: 10px; }
+            /* 表单间距收紧 */
+            .field { margin-bottom: 8px; }
+            .field-label { margin: 0 0 4px; font-size: 12px; }
+            textarea.input-full, input.input-full, input[type="text"],
+            input[type="number"], select { padding: 8px 11px; }
+            .adv-panel { margin-top: 10px; padding-top: 10px; }
+            .form-actions { margin-top: 10px; }
             .btn { padding: 10px 14px; font-size: 13.5px; }
             thead { display: none; }
             tr { display: block; border: 1px solid var(--border); padding: 12px; margin-bottom: 10px; border-radius: 12px; background: var(--surface); position: relative; }
@@ -510,9 +527,13 @@
             td:nth-child(1) { position: absolute; top: 12px; right: 12px; }
             td:nth-child(2) { font-weight: 650; font-size: 14px; color: var(--text); padding-right: 26px; margin-bottom: 8px; }
             td:nth-child(3) { margin-bottom: 8px; }
-            td:nth-child(3) .status-action-wrapper { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+            /* 手机卡片模式：状态徽章+按钮统一靠左紧凑排列，间距一致，不拉伸铺开 */
+            td:nth-child(3) .status-action-wrapper { display: flex; align-items: center; justify-content: flex-start; flex-wrap: wrap; gap: 8px; }
+            /* 手机端按钮整体再小一号，保证一行放得下 */
+            td:nth-child(3) .status-action-wrapper .btn { flex: 0 0 auto; height: 27px; padding: 0 9px; font-size: 12px; }
+            td:nth-child(3) .status-action-wrapper .status { height: 27px; }
             td:nth-child(4) { margin-bottom: 8px; }
-            .select-col, .progress-col, .status-action-col { width: auto; }
+            .select-col, .progress-col, .status-action-col { width: auto; min-width: 0; }
             .batch-bar { flex-direction: column; align-items: stretch; gap: 8px; }
             .batch-info { font-size: 12px; gap: 10px; }
             .progress-bar { height: 5px; }
@@ -567,29 +588,38 @@
             <form id="downForm">
                 <div class="field">
                     <label class="field-label" for="urlInput">m3u8 链接</label>
-                    <textarea class="input-full" id="urlInput" name="url" placeholder="粘贴 m3u8 链接，支持多个链接混合输入" required rows="3"></textarea>
+                    <textarea class="input-full" id="urlInput" name="url" placeholder="粘贴 m3u8 链接，支持多个链接混合输入" required rows="2"></textarea>
                 </div>
-                <div class="field-row">
-                    <div class="field grow">
-                        <label class="field-label" for="nameInput">视频名称</label>
-                        <input type="text" id="nameInput" name="name" value="video" required>
+                <div class="form-actions">
+                    <button type="submit" class="btn btn-main" style="flex:1;">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                        开始下载
+                    </button>
+                    <button type="button" id="clearFormBtn" class="btn btn-secondary" title="清空所有表单字段（含高级选项）">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px;"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                        清除
+                    </button>
+                    <button type="button" id="toggleAdvanced" class="btn btn-secondary" title="名称 / 目录 / Referer / UA / 指纹 / 并发 / 自定义头">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                        高级选项
+                    </button>
+                </div>
+
+                <div id="advancedOptions" class="adv-panel" style="display: none;">
+                    <div class="adv-tri">
+                    <div class="adv-item">
+                        <label class="adv-label" for="nameInput">视频名称</label>
+                        <input type="text" id="nameInput" name="name" value="video">
                     </div>
-                    <div class="field grow">
-                        <label class="field-label" for="subPathInput">下载子目录（选填）</label>
+                    <div class="adv-item">
+                        <label class="adv-label" for="subPathInput">下载子目录（选填）</label>
                         <input type="text" class="input-full" name="sub_path" id="subPathInput" placeholder="如 movie1">
                     </div>
-                    <div class="field grow">
-                        <label class="field-label" for="refererInput">全局 Referer（选填）</label>
+                    <div class="adv-item">
+                        <label class="adv-label" for="refererInput">全局 Referer（选填）</label>
                         <input type="text" id="refererInput" name="referer" value="https://">
                     </div>
                 </div>
-
-                <button type="button" id="toggleAdvanced" class="btn btn-ghost btn-full" style="font-size: 13px;">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-                    高级选项（UA / 指纹 / 并发 / 自定义头）
-                </button>
-
-                <div id="advancedOptions" class="adv-panel" style="display: none;">
                     <div class="adv-tri">
                     <div class="adv-item">
                         <label class="adv-label" for="presetSelect">浏览器档</label>
@@ -633,17 +663,6 @@
                         <label class="adv-label" for="headersInput">自定义请求头（选填，每行 Key:Value）</label>
                         <textarea class="input-full" name="custom_headers" id="headersInput" rows="2" placeholder="Sec-Fetch-Site: cross-site&#10;Sec-Fetch-Mode: cors"></textarea>
                     </div>
-                </div>
-
-                <div class="form-actions">
-                    <button type="submit" class="btn btn-main" style="flex:1;">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                        开始下载
-                    </button>
-                    <button type="button" id="clearFormBtn" class="btn btn-secondary" title="清空所有表单字段（含高级选项）">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px;"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-                        清除
-                    </button>
                 </div>
             </form>
         </div>
@@ -857,39 +876,19 @@
             return (n / div).toFixed(1) + ' ' + 'KMGTPE'[exp] + 'B';
         }
 
-        // ============ 状态条（status dock）轮询 ============
-        // 独立于 /api/tasks 拉取 /api/stats（开销很小，不返回 tasks）。
-        // 间隔自适应：有任务在跑（worker/队列 > 0）3s，空闲 10s——
-        // 空闲时数字不会变，没必要高频轮询；与 tasks 的 2s/10s 节奏基本对齐。
-        const STATS_ACTIVE_INTERVAL = 3000;
-        const STATS_IDLE_INTERVAL = 10000;
-        let statsInFlight = false;
-        let statsTimer = null;
-        async function refreshStats() {
-            if (document.hidden) return;
-            if (statsInFlight) return;
-            statsInFlight = true;
-            let interval = STATS_IDLE_INTERVAL;
-            try {
-                const resp = await apiFetch('/api/stats');
-                const s = await resp.json();
-                document.getElementById('dockActive').textContent = s.active_workers || 0;
-                document.getElementById('dockMax').textContent = s.max_workers || 0;
-                document.getElementById('dockQueued').textContent = s.queued_tasks || 0;
-                document.getElementById('dockSpeed').textContent = formatBytes(s.current_speed || 0) + '/s';
-                // 没在跑的时候速度数字变灰
-                document.getElementById('dockSpeed').classList.toggle('idle', !(s.current_speed > 0));
-                // 有任务在跑（或队列有任务）用活跃间隔，否则降频
-                interval = (s.active_workers > 0 || s.queued_tasks > 0) ? STATS_ACTIVE_INTERVAL : STATS_IDLE_INTERVAL;
-            } catch (e) {
-                // 网络异常不刷数字，保持上一次值
-            } finally {
-                statsInFlight = false;
-                if (statsTimer) clearTimeout(statsTimer);
-                statsTimer = setTimeout(refreshStats, interval);
-            }
+        // ============ 状态条（status dock）============
+        // 不再单独轮询 /api/stats：服务端已把 queued_tasks/current_speed 并进
+        // /api/tasks 响应，一次请求同时喂任务列表和状态坞，请求数直接减半。
+        // （/api/stats 接口保留，供外部脚本调用）
+        function updateStatsDock(s) {
+            if (!s) return;
+            document.getElementById('dockActive').textContent = s.active_workers || 0;
+            document.getElementById('dockMax').textContent = s.max_workers || 0;
+            document.getElementById('dockQueued').textContent = s.queued_tasks || 0;
+            document.getElementById('dockSpeed').textContent = formatBytes(s.current_speed || 0) + '/s';
+            // 没在跑的时候速度数字变灰
+            document.getElementById('dockSpeed').classList.toggle('idle', !(s.current_speed > 0));
         }
-        refreshStats();
 
         // ============ CDN 状态徽章渲染 ============
         // prewarm_status: ok / warn / fail / pending
@@ -945,8 +944,9 @@
         document.querySelectorAll('.filter-chip').forEach(c => {
             c.addEventListener('click', () => setFilter(c.dataset.filter));
         });
-        const ACTIVE_REFRESH_INTERVAL = 2000;
-        const IDLE_REFRESH_INTERVAL = 10000;
+        // 有任务在跑 3s（进度条有 0.35s 过渡动画，3s 也不显得卡顿），空闲 15s
+        const ACTIVE_REFRESH_INTERVAL = 3000;
+        const IDLE_REFRESH_INTERVAL = 15000;
 
         function escapeHtml(value) {
             return String(value ?? '').replace(/[&<>"']/g, function(ch) {
@@ -1068,6 +1068,7 @@
             form.elements['concurrency'].value = '3';
             form.elements['fingerprint'].value = 'chrome';
             document.getElementById('presetSelect').value = '';
+            autoGrowUrl(); // 清空后链接框高度复位为 2 行
             showToast('表单已清空');
         };
 
@@ -1078,8 +1079,8 @@
             const isOpen = panel.style.display === 'grid';
             panel.style.display = isOpen ? 'none' : 'grid';
             this.innerHTML = isOpen
-                ? gearSvg + '&nbsp; 高级选项（UA / 指纹 / 并发 / 自定义头）'
-                : gearSvg + '&nbsp; 收起高级选项';
+                ? gearSvg + '&nbsp; 高级选项'
+                : gearSvg + '&nbsp; 收起';
         };
 
         // 浏览器档位预设：选了就自动填 UA + TLS指纹（Origin/Referer 保留你已填的）
@@ -1157,6 +1158,16 @@
 
         // 页面加载时恢复表单
         loadFormState();
+
+        // m3u8 链接框：默认 2 行，粘贴多行链接自动增高（上限约 8 行后内部滚动）
+        const urlTa = document.getElementById('urlInput');
+        function autoGrowUrl() {
+            if (!urlTa) return;
+            urlTa.style.height = 'auto';
+            urlTa.style.height = Math.min(urlTa.scrollHeight, 210) + 'px';
+        }
+        urlTa.addEventListener('input', autoGrowUrl);
+        autoGrowUrl();
 
         document.getElementById('localMergeForm').onsubmit = async function(e) {
             e.preventDefault();
@@ -1239,13 +1250,74 @@
         let hlsInst = null;
         const browserPlayableExts = ['.mp4', '.m4a', '.mp3', '.aac', '.webm', '.m3u8'];
 
-        // 夸克/UC/QQ 等国产浏览器会用自家播放器"接管" <video>：点全屏后进独立播放层，
-        // 关闭我们的弹窗后它还挂在页面上且无退出按钮。缓解策略：
-        //   1) video 加 x5-playsinline / t7-video-player-type=inline 等 inline 属性（上面 HTML）
-        //   2) 这类 UA 下禁用 Plyr 的全屏/PiP 控制，改为弹窗直接铺满全屏（zen 模式）——
-        //      用户不会触发系统全屏，接管层就不会出现；本弹窗的 × 按钮始终可见可关
+        // 夸克/UC/QQ 等国产浏览器会用自家播放器"接管" <video>。最终策略：
+        // 这类 UA 不初始化 Plyr，直接用原生 <video controls> 在弹窗里播，
+        // 让浏览器自动接管（接管/退出/全屏都归它管，能正常退出）。
+        // 关键约束：video 元素常驻复用、绝不销毁重建——销毁重建会让接管
+        // 悬浮层失去宿主而残留堆积；关闭时只 pause + 清 src + load()。
+        // （window.open 直链方案弃用：夸克会先弹"选择存储还是播放"确认页，体验差）
         const HIJACK_UA_RE = /Quark|UCBrowser|MQQBrowser|HeyTapBrowser|OppoBrowser|vivoBrowser|baiduboxapp|Baiduboxapp/i;
         const isHijackUA = HIJACK_UA_RE.test(navigator.userAgent);
+
+        // ============ 续播：localStorage 记录播放位置 ============
+        // key: ddm3u8:pos:{taskId}，值 {t:秒, dur:秒, at:时间戳}。
+        // 播放中每 5s、暂停/关闭弹窗时保存；播到接近片尾自动清除。
+        // 点开时若记录 >= 15s，弹确认"从上次位置继续？"，确定后 seek 过去。
+        const POS_KEY_PREFIX = 'ddm3u8:pos:';
+        let posTaskId = null;
+
+        function posLoad(id) {
+            try {
+                const p = JSON.parse(localStorage.getItem(POS_KEY_PREFIX + id) || 'null');
+                return (p && typeof p.t === 'number' && p.t >= 15) ? p : null;
+            } catch (e) { return null; }
+        }
+        function posSave(id, t, dur) {
+            try {
+                if (!id || typeof t !== 'number' || !isFinite(t) || t < 5) return;
+                // 播到接近片尾：视为看完，清除记录
+                if (dur && isFinite(dur) && t > dur - 15) {
+                    localStorage.removeItem(POS_KEY_PREFIX + id);
+                    return;
+                }
+                localStorage.setItem(POS_KEY_PREFIX + id, JSON.stringify({ t: Math.floor(t), dur: Math.floor(dur || 0), at: Date.now() }));
+            } catch (e) {}
+        }
+        function fmtPos(s) {
+            s = Math.max(0, Math.floor(s || 0));
+            const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+            return (h > 0 ? h + ':' + String(m).padStart(2, '0') : String(m)) + ':' + String(s % 60).padStart(2, '0');
+        }
+        function bindPosSaver(id) {
+            posTaskId = id;
+            const el = document.getElementById('playerVideo');
+            if (el._posBound) return;
+            el._posBound = true;
+            let lastSave = 0;
+            el.addEventListener('timeupdate', () => {
+                const now = Date.now();
+                if (now - lastSave >= 5000) {
+                    lastSave = now;
+                    if (!el.paused) posSave(posTaskId, el.currentTime, el.duration);
+                }
+            });
+            el.addEventListener('pause', () => posSave(posTaskId, el.currentTime, el.duration));
+            el.addEventListener('ended', () => {
+                try { localStorage.removeItem(POS_KEY_PREFIX + posTaskId); } catch (e) {}
+            });
+            // 直接关页面/切后台时也保存位置（5s 定时器会丢最后几秒进度）
+            const saveNow = () => { if (!el.paused) posSave(posTaskId, el.currentTime, el.duration); };
+            window.addEventListener('pagehide', saveNow);
+            document.addEventListener('visibilitychange', () => { if (document.hidden) saveNow(); });
+        }
+        function resumePromptAndSeek(id, el) {
+            const p = posLoad(id);
+            if (!p) return;
+            if (!confirm(`上次播放到 ${fmtPos(p.t)}，从上次位置继续吗？\n（取消则从头播放）`)) return;
+            const seek = () => { try { el.currentTime = p.t; } catch (e) {} };
+            if (el.readyState >= 1) seek();
+            else el.addEventListener('loadedmetadata', seek, { once: true });
+        }
 
         function ensurePlyr() {
             if (plyrInst) return plyrInst;
@@ -1296,6 +1368,12 @@
             if (plyrInst) { try { plyrInst.pause(); plyrInst.destroy(); } catch (e) {} plyrInst = null; }
             destroyHls();
             const el = document.getElementById('playerVideo');
+            // 接管型浏览器：先尝试退出标准全屏，避免接管层叠在我们的弹窗上残留
+            if (isHijackUA && document.fullscreenElement) {
+                try { document.exitFullscreen(); } catch (e) {}
+            }
+            // 关闭前记录播放位置（续播用），必须在清空 src 之前读 currentTime
+            if (posTaskId) { try { posSave(posTaskId, el.currentTime, el.duration); } catch (e) {} }
             try { el.pause(); el.removeAttribute('src'); el.load(); } catch (e) {}
             modal.style.display = 'none';
         }
@@ -1316,6 +1394,21 @@
                 return;
             }
 
+            // 接管型浏览器：原生 <video controls> 页内播放，交给浏览器自动接管；
+            // video 元素常驻复用，避免接管悬浮层残留
+            if (isHijackUA) {
+                openPlayerModal(t.name || id);
+                if (plyrInst) { try { plyrInst.destroy(); } catch (e) {} plyrInst = null; }
+                destroyHls();
+                const el = document.getElementById('playerVideo');
+                el.controls = true;
+                el.src = '/api/media/' + encodeURIComponent(id);
+                bindPosSaver(id);
+                resumePromptAndSeek(id, el);
+                el.play().catch(() => {});
+                return;
+            }
+
             openPlayerModal(t.name || id);
             const plyr = ensurePlyr();
 
@@ -1325,6 +1418,9 @@
                 title: t.name || '',
                 sources: [{ src: '/api/media/' + encodeURIComponent(id) }],
             };
+            // 续播：记录位置，有历史记录则询问恢复
+            bindPosSaver(id);
+            resumePromptAndSeek(id, document.getElementById('playerVideo'));
             try { await plyr.play(); } catch (e) {
                 // 自动播放被浏览器策略拦截属正常现象（用户手动点播放即可）
             }
@@ -1337,8 +1433,6 @@
             const t = snap.tasks[id] || {};
             openPlayerModal(`${t.name || id}（在线播放，边下边播）`);
             const el = document.getElementById('playerVideo');
-            const plyr = ensurePlyr();
-            plyr.source = { type: 'video', title: t.name || '', sources: [] };
 
             const src = '/api/stream/' + encodeURIComponent(id) + '/playlist.m3u8';
             destroyHls();
@@ -1356,11 +1450,54 @@
                 closePlayer();
                 return;
             }
+
+            // 接管型浏览器：不初始化 Plyr，原生 <video controls> + hls.js 喂流，
+            // 让夸克等自动接管（退出归它管）；video 元素常驻复用避免悬浮层残留
+            if (isHijackUA) {
+                if (plyrInst) { try { plyrInst.destroy(); } catch (e) {} plyrInst = null; }
+                el.controls = true;
+                if (el.canPlayType('application/vnd.apple.mpegurl')) {
+                    el.src = src;
+                } else if (window.Hls && Hls.isSupported()) {
+                    hlsInst = new Hls({
+                        maxBufferLength: 60, maxMaxBufferLength: 180, backBufferLength: 60,
+                        startFragPrefetch: true, fragLoadingMaxRetry: 4, manifestLoadingMaxRetry: 2,
+                    });
+                    hlsInst.on(Hls.Events.ERROR, (evt, data) => {
+                        if (data.fatal) {
+                            showToast('在线播放失败: ' + (data.details || '未知错误'), 'error');
+                            destroyHls();
+                        }
+                    });
+                    hlsInst.loadSource(src);
+                    hlsInst.attachMedia(el);
+                } else {
+                    showToast('当前浏览器不支持 HLS 播放', 'error');
+                    return;
+                }
+                bindPosSaver(id);
+                resumePromptAndSeek(id, el);
+                el.play().catch(() => {});
+                return;
+            }
+
+            const plyr = ensurePlyr();
+            plyr.source = { type: 'video', title: t.name || '', sources: [] };
+
             if (el.canPlayType('application/vnd.apple.mpegurl')) {
                 // iOS Safari：原生 HLS 支持，src 直接填
                 el.src = src;
             } else if (window.Hls && Hls.isSupported()) {
-                hlsInst = new Hls({ maxBufferLength: 30, backBufferLength: 30 });
+                // 缓冲调优：seek 快进时优先命中内存缓冲，其次命中代理的磁盘预取缓存；
+                // 起播用 startFragPrefetch 在清单加载期间就预取首分片
+                hlsInst = new Hls({
+                    maxBufferLength: 60,     // 前向缓冲 60s（默认 30）：快进落点更多已在内存
+                    maxMaxBufferLength: 180, // 缓冲上限放宽，网速快时多攒
+                    backBufferLength: 60,    // 回看缓冲 60s：往回拖先吃内存，再吃磁盘缓存
+                    startFragPrefetch: true,
+                    fragLoadingMaxRetry: 4,  // 源站抖动多试几次，别一两次失败就整段黑屏
+                    manifestLoadingMaxRetry: 2,
+                });
                 hlsInst.on(Hls.Events.ERROR, (evt, data) => {
                     if (data.fatal) {
                         showToast('在线播放失败: ' + (data.details || '未知错误'), 'error');
@@ -1373,6 +1510,9 @@
                 showToast('当前浏览器不支持 HLS 播放', 'error');
                 return;
             }
+            // 续播：在线播也记录/恢复位置
+            bindPosSaver(id);
+            resumePromptAndSeek(id, el);
             try { await plyr.play(); } catch (e) {}
         }
 
@@ -1438,7 +1578,7 @@
                     body: JSON.stringify({ value: rl })
                 });
                 closeMpModal();
-                refreshStats();
+                refreshNow(); // 并发/限速改动立即反映到状态坞（数据随 /api/tasks 回来）
                 showToast(`并发数已设为 ${mp}` + (rl > 0 ? `，全局限速 ${rl} MB/s` : ''));
             } catch (err) {
                 showToast(err.message || '保存失败', 'error');
@@ -1584,6 +1724,7 @@
                 const response = await apiFetch('/api/tasks');
                 const data = await response.json();
                 window._taskSnap = data; // 播放器等模块按任务 ID 查详情用
+                updateStatsDock(data);   // 状态坞与任务列表共用这一次请求
 
                 const taskIds = Array.isArray(data.task_order) ? data.task_order : Object.keys(data.tasks);
                 const hasActiveTask = taskIds.some(id => ['排队中', '下载中', '合并中', '等待FFmpeg', '转换中'].includes(data.tasks[id].status));
@@ -1729,7 +1870,7 @@
                     // 未完成任务（非合并/转换流程、非音频任务）提供在线播：
                     // 已下载的分片直接播，缺的边下边播顺便落盘缓存
                     if (!['已完成', '完成(强合)', '完成(音频)', '合并中', '等待FFmpeg', '转换中'].includes(t.status) && !t.audio_target) {
-                        btns += `<button class="btn btn-sm btn-secondary" data-task-id="${safeId}" onclick="playStream(this.dataset.taskId)">▶ 在线播</button>`;
+                        btns += `<button class="btn btn-sm btn-secondary btn-play-inline" data-task-id="${safeId}" onclick="playStream(this.dataset.taskId)" title="在线播放（边下边播）"><span class="lbl-full">▶ 在线播</span><span class="lbl-icon" aria-label="在线播放">▶</span></button>`;
                     }
 
                     html += `
@@ -1780,13 +1921,8 @@
                     clearTimeout(refreshTimer);
                     refreshTimer = null;
                 }
-                if (statsTimer) {
-                    clearTimeout(statsTimer);
-                    statsTimer = null;
-                }
             } else {
-                refreshNow();
-                refreshStats();
+                refreshNow(); // 状态坞数据随 /api/tasks 一起回来，单独的 stats 轮询已移除
             }
         });
 
