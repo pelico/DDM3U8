@@ -4,6 +4,8 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>DDM3U8 下载器</title>
+    <!-- Plyr 播放器（embed 静态资源，离线可用） -->
+    <link rel="stylesheet" href="/assets/plyr.css">
     <style>
         :root {
             --bg: #f5f7fa;
@@ -767,6 +769,16 @@
         </div>
     </div>
 
+    <!-- 点播播放弹窗（Plyr：倍速 / 快进 / 进度条拖动 / 全屏） -->
+    <div id="playerModal" class="modal">
+        <div class="modal-content" style="max-width:760px; padding:16px;">
+            <span class="close-btn" onclick="closePlayer()">&times;</span>
+            <div id="playerTitle" style="margin:0 24px 12px 0; padding-bottom:10px; border-bottom:1px solid var(--border); font-size:14px; font-weight:650; word-break:break-all; line-height:1.4;"></div>
+            <video id="playerVideo" playsinline controls style="width:100%; border-radius:10px; background:#000;"></video>
+            <div id="playerHint" style="display:none; margin-top:10px; font-size:12.5px; color:var(--muted); line-height:1.6;"></div>
+        </div>
+    </div>
+
     <!-- 底部悬浮状态条：图标 + 数字，实时显示运行/排队/速度/峰值；齿轮可设并发数。独立于页面滚动 -->
     <div class="status-dock" id="statusDock" role="status" aria-live="polite">
         <span class="status-dock-item" title="正在下载/合并/转换的任务数 / 并发上限">
@@ -1204,6 +1216,62 @@
             if (event.target == document.getElementById('folderModal')) closeFolderModal();
             if (event.target == document.getElementById('mpModal')) closeMpModal();
             if (event.target == document.getElementById('browseModal')) closeBrowseModal();
+            if (event.target == document.getElementById('playerModal')) closePlayer();
+        }
+
+        // ============ 点播播放（Plyr：倍速 / 快进 / 进度条拖动 / 全屏） ============
+        // 媒体地址是同源相对路径 /api/media/{id}：局域网 IP、Tailscale、Cloudflare Tunnel
+        // 访问时自动跟随当前页面 host，无跨域问题。
+        let plyrInst = null;
+        const browserPlayableExts = ['.mp4', '.m4a', '.mp3', '.aac', '.webm', '.m3u8'];
+
+        function closePlayer() {
+            const modal = document.getElementById('playerModal');
+            if (modal.style.display !== 'block') return;
+            if (plyrInst) { try { plyrInst.pause(); } catch (e) {} }
+            modal.style.display = 'none';
+        }
+
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Escape') closePlayer();
+        });
+
+        async function playTask(id) {
+            const snap = window._taskSnap || { tasks: {} };
+            const t = snap.tasks[id] || {};
+            // 判断媒体类型：音频任务有 audio_target；否则按成品扩展名区分
+            const ext = (t.audio_target ? (t.audio_target.output_path || '') : (t.output_file || '')).toLowerCase().replace(/^.*(\.[a-z0-9]+)$/, '$1');
+            const isAudio = !!t.audio_target || ['.m4a', '.mp3', '.aac'].includes(ext);
+
+            if (!t.audio_target && !browserPlayableExts.includes(ext)) {
+                showToast(`浏览器不支持直接播放 ${ext || '该格式'} 文件（如 TS/MKV），请下载后用本地播放器观看`, 'error');
+                return;
+            }
+
+            const el = document.getElementById('playerVideo');
+            document.getElementById('playerTitle').textContent = t.name || id;
+            document.getElementById('playerModal').style.display = 'block';
+
+            if (!plyrInst) {
+                plyrInst = new Plyr(el, {
+                    iconUrl: '/assets/plyr.svg', // 离线图标 sprite（默认指向 cdn.plyr.io，内网不可达）
+                    controls: ['play-large', 'restart', 'rewind', 'play', 'fast-forward', 'progress', 'current-time', 'duration', 'mute', 'volume', 'speed', 'settings', 'pip', 'fullscreen'],
+                    speed: { selected: 1, options: [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] },
+                    settings: ['speed', 'loop'],
+                    seekTime: 10,
+                    keyboard: { focused: true, global: true },
+                });
+            }
+
+            // 用 source setter 整体替换源，Plyr 会自动重建缓冲
+            plyrInst.source = {
+                type: isAudio ? 'audio' : 'video',
+                title: t.name || '',
+                sources: [{ src: '/api/media/' + encodeURIComponent(id) }],
+            };
+            try { await plyrInst.play(); } catch (e) {
+                // 自动播放被浏览器策略拦截属正常现象（用户手动点播放即可）
+            }
         }
 
         // ============ 下载设置（并发数 + 全局限速） ============
@@ -1388,6 +1456,7 @@
             try {
                 const response = await apiFetch('/api/tasks');
                 const data = await response.json();
+                window._taskSnap = data; // 播放器等模块按任务 ID 查详情用
 
                 const taskIds = Array.isArray(data.task_order) ? data.task_order : Object.keys(data.tasks);
                 const hasActiveTask = taskIds.some(id => ['排队中', '下载中', '合并中', '等待FFmpeg', '转换中'].includes(data.tasks[id].status));
@@ -1480,14 +1549,17 @@
                         case '已完成':
                             displayPercent = 100;
                             statusClass = 'status-done';
+                            btns = `<button class="btn btn-sm btn-main" onclick="playTask('${safeId}')">▶ 播放</button>`;
                             break;
                         case '完成(强合)':
                             displayPercent = 100;
                             statusClass = 'status-warn';
+                            btns = `<button class="btn btn-sm btn-main" onclick="playTask('${safeId}')">▶ 播放</button>`;
                             break;
                         case '完成(音频)':
                             displayPercent = 100;
                             statusClass = 'status-done';
+                            btns = `<button class="btn btn-sm btn-main" onclick="playTask('${safeId}')">▶ 播放</button>`;
                             break;
                         case '已暂停':
                         case '已中断':
@@ -1728,5 +1800,7 @@
         initScrollDetection();
         refreshNow();
     </script>
+    <!-- Plyr 播放器脚本（embed 静态资源，放 body 尾避免阻塞首屏） -->
+    <script src="/assets/plyr.polyfilled.min.js"></script>
 </body>
 </html>

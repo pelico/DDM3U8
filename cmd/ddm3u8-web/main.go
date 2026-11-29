@@ -12,7 +12,7 @@ import (
 	"github.com/pelico/DDM3U8-go/internal/server"
 )
 
-//go:embed templates/index.html
+//go:embed templates
 var templatesFS embed.FS
 
 func main() {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -69,6 +70,9 @@ func (s *Server) routes() {
 	// 静态首页（embed 的 templates/index.html）
 	s.mux.HandleFunc("/", s.withAuth(s.index))
 
+	// 前端静态资源（Plyr 播放器 CSS/JS/SVG sprite，embed 进二进制，离线可用）
+	s.mux.HandleFunc("/assets/", s.withAuth(s.assetHandler))
+
 	// 任务管理
 	s.mux.HandleFunc("/api/tasks", s.withAuth(s.tasksHandler))
 	s.mux.HandleFunc("/api/task/", s.withAuth(s.taskActionHandler)) // /api/task/{id} 和 /api/task/{id}/debug
@@ -84,6 +88,9 @@ func (s *Server) routes() {
 	// 文件浏览
 	s.mux.HandleFunc("/api/folders", s.withAuth(s.foldersHandler))
 	s.mux.HandleFunc("/api/browse", s.withAuth(s.browseHandler))
+
+	// 点播播放：按任务 ID 提供已完成任务的成品文件（支持 Range，进度条拖动可用）
+	s.mux.HandleFunc("/api/media/", s.withAuth(s.mediaHandler))
 
 	// 创建下载任务（与 Flask /down 完全兼容）
 	s.mux.HandleFunc("/down", s.withAuth(s.downHandler))
@@ -403,6 +410,58 @@ func (s *Server) browseHandler(w http.ResponseWriter, r *http.Request) {
 		"dirs":  dirs,
 		"files": files,
 	})
+}
+
+// assetHandler GET /assets/{name} — 前端静态资源（Plyr 播放器文件）。
+// 白名单校验 + embed FS 直读，离线可用（不依赖 cdn.plyr.io）。
+func (s *Server) assetHandler(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, "/assets/")
+	var ctype string
+	switch name {
+	case "plyr.css":
+		ctype = "text/css; charset=utf-8"
+	case "plyr.polyfilled.min.js":
+		ctype = "application/javascript; charset=utf-8"
+	case "plyr.svg":
+		ctype = "image/svg+xml"
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	data, err := fs.ReadFile(s.cfg.TemplatesFS, "templates/"+name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", ctype)
+	// 内容随二进制固定，缓存一天；升级后 URL 不变，浏览器侧强制刷新即可
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Write(data)
+}
+
+// mediaHandler GET /api/media/{taskId} — 点播已完成任务的成品文件。
+// http.ServeFile 自带 Range 支持：进度条拖动 / 断点重试 / iOS Safari 空气播放都可用。
+// 同源接口（页面与媒体同 host:port），经 Cloudflare Tunnel / Tailscale / 局域网 IP 访问
+// 时浏览器请求的 host 与页面一致，无跨域问题，前端用相对路径引用即可。
+func (s *Server) mediaHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 GET"})
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/api/media/")
+	// 任务 ID 是 uuid 前 8 位（字母数字），杜绝任何路径拼接风险
+	if id == "" || strings.ContainsAny(id, "/\\") || !taskIdRe.MatchString(id) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效的任务 ID"})
+		return
+	}
+	path, err := s.tm.MediaPath(id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	// inline 播放（不触发下载弹窗）；文件名 UTF-8 编码兼容中文
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": filepath.Base(path)}))
+	http.ServeFile(w, r, path)
 }
 
 // downHandler POST /down 创建下载任务
@@ -793,6 +852,9 @@ func safeSubPath(rootDir, sub string) (string, bool) {
 //   - URL 外带反引号、引号、括号等
 //   - URL 带 query string（如 video.m3u8?token=xxx）
 var m3u8URLRe = regexp.MustCompile(`https?://[^\s'"` + "`" + `\)\}\]]*?\.m3u8(?:[?#][^\s'"` + "`" + `\)\}\]]*)?`)
+
+// taskIdRe 任务 ID 白名单：uuid 前 8 位（字母数字），用于 /api/media/{id}
+var taskIdRe = regexp.MustCompile(`^[0-9a-fA-F]{8}$`)
 
 func extractM3U8URLs(text string) []string {
 	urls := []string{}

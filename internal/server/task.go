@@ -1440,6 +1440,54 @@ func (m *TaskManager) BrowseDir(rel string) ([]string, []map[string]interface{},
 	return dirs, files, nil
 }
 
+// MediaPath 返回已完成任务成品文件的绝对路径（点播播放用）。
+// 只允许三种完成态：已完成 / 完成(强合) / 完成(音频)。
+// 路径来源：音频任务取 AudioTarget.OutputPath，下载任务取 OutputFile（兜底 cfg.Output）。
+// 校验：文件存在且必须位于任务 downloadDir 之下（双保险防路径逃逸）。
+// 不暴露任意文件读取：调用方只能按任务 ID 播放该任务自己的成品。
+func (m *TaskManager) MediaPath(id string) (string, error) {
+	m.mu.RLock()
+	t, ok := m.tasks[id]
+	if !ok {
+		m.mu.RUnlock()
+		return "", fmt.Errorf("任务不存在")
+	}
+	status := t.Status
+	var p string
+	switch {
+	case t.AudioTarget != nil:
+		p = t.AudioTarget.OutputPath
+	case t.OutputFile != "":
+		p = t.OutputFile
+	default:
+		p = t.cfg.Output
+	}
+	base := t.DownloadDir
+	if base == "" {
+		base = m.downloadDir
+	}
+	m.mu.RUnlock()
+
+	switch status {
+	case StatusDone, "完成(强合)", "完成(音频)":
+		// 允许播放
+	default:
+		return "", fmt.Errorf("任务尚未完成，无法播放")
+	}
+	if p == "" {
+		return "", fmt.Errorf("任务没有成品文件")
+	}
+	info, err := os.Stat(p)
+	if err != nil || info.IsDir() {
+		return "", fmt.Errorf("成品文件不存在（可能已被移动或删除）")
+	}
+	// 双保险：文件必须在 downloadDir 之下
+	if r, err := filepath.Rel(base, p); err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("文件路径超出下载目录范围")
+	}
+	return p, nil
+}
+
 // ListFolders 扫描一层 + 二层子目录
 // 与本地合并文件夹缓存共享 5s TTL 缓存。
 func (m *TaskManager) ListFolders() []string {
