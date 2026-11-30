@@ -89,6 +89,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/stats", s.withAuth(s.statsHandler))
 	s.mux.HandleFunc("/api/max_parallel", s.withAuth(s.maxParallelHandler))
 	s.mux.HandleFunc("/api/rate_limit", s.withAuth(s.rateLimitHandler))
+	s.mux.HandleFunc("/api/schedule", s.withAuth(s.scheduleHandler))
 
 	// 文件浏览
 	s.mux.HandleFunc("/api/folders", s.withAuth(s.foldersHandler))
@@ -183,6 +184,43 @@ func (s *Server) rateLimitHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	s.tm.SetRateLimit(v)
 	writeJSON(w, http.StatusOK, map[string]int{"rate_limit_mb": s.tm.RateLimit()})
+}
+
+// scheduleHandler GET/POST(PUT) /api/schedule — 全局定时计划
+// 读：返回 {enabled, rules, applied, applied_desc}；
+// 写：JSON body {"enabled":bool,"rules":[{time,action,limit_kb}]}，校验后持久化并立即生效。
+func (s *Server) scheduleHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		enabled, rules, applied := s.tm.GetSchedule()
+		desc := ""
+		if enabled {
+			desc = describeRule(s.tm.currentRule())
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"enabled": enabled, "rules": rules, "applied": applied, "applied_desc": desc,
+		})
+		return
+	}
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Enabled bool           `json:"enabled"`
+		Rules   []ScheduleRule `json:"rules"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+		return
+	}
+	if err := s.tm.SetSchedule(body.Enabled, body.Rules); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	enabled, rules, applied := s.tm.GetSchedule()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"enabled": enabled, "rules": rules, "applied": applied,
+	})
 }
 
 // ListenAndServe 启动 HTTP 服务

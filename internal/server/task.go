@@ -59,6 +59,10 @@ type Task struct {
 	startedAt time.Time
 	cmd       string
 
+	// 手动恢复标记（不持久化）：定时暂停窗口内用户主动恢复的任务允许立即启动，
+	// 窗口内新添加的排队任务则保持排队，窗口结束后由 evalSchedule 统一补跑。
+	userResumed bool
+
 	// 对外可见字段（与 armv7l 分支 Python 版对齐，中间件依赖这些字段同步任务）
 	DownloadDir  string            `json:"download_dir,omitempty"`
 	TempDir      string            `json:"temp_dir,omitempty"`
@@ -96,6 +100,15 @@ type TaskManager struct {
 	limitMu      sync.Mutex
 	limitMB      int
 	limitLimiter *downloader.RateLimiter
+
+	// 全局定时计划（见 schedule.go）：规则持久化，后台 goroutine 定时评估切换。
+	// schedApplied 是上次应用的规则键；schedAutoPaused 记录被定时暂停的任务，
+	// 窗口结束只恢复这批（手动恢复过的不受影响）。
+	schedEnabled    bool
+	schedRules      []ScheduleRule
+	schedApplied    string
+	schedAutoPaused map[string]bool
+	schedMu         sync.Mutex
 
 	downloadDir string
 	tempBaseDir string
@@ -166,15 +179,16 @@ func NewTaskManager(maxParallel int, downloadDir, tempBaseDir, ffmpegPath, finge
 		maxParallel = 1
 	}
 	return &TaskManager{
-		tasks:        map[string]*Task{},
-		idemIndex:    map[string]string{},
-		maxParallel:  maxParallel,
-		limitLimiter: downloader.NewRateLimiter(0), // 默认不限速
-		downloadDir:  downloadDir,
-		tempBaseDir:  tempBaseDir,
-		ffmpegPath:   ffmpegPath,
-		fingerprint:  fingerprint,
-		dbPath:       dbPath,
+		tasks:           map[string]*Task{},
+		idemIndex:       map[string]string{},
+		maxParallel:     maxParallel,
+		limitLimiter:    downloader.NewRateLimiter(0), // 默认不限速
+		schedAutoPaused: map[string]bool{},
+		downloadDir:     downloadDir,
+		tempBaseDir:     tempBaseDir,
+		ffmpegPath:      ffmpegPath,
+		fingerprint:     fingerprint,
+		dbPath:          dbPath,
 	}
 }
 
@@ -395,10 +409,12 @@ func buildCmdString(cfg downloader.Config) string {
 // 下载/合并/音频转换任务共用并发槽：音频任务（AudioTarget!=nil）也由这里统一调度，
 // 避免"一次性创建大量音频任务时全部同时起 ffmpeg 进程"不受 maxParallel 约束。
 func (m *TaskManager) schedule() {
-	// 单轮循环把可启动的排队任务尽量填满到 maxParallel，最后才释放锁。
-	// 每轮重新统计 active（占位后该任务即算作 Running），直到无空槽或没排队任务为止。
-	// 任务启动用 goroutine，不阻塞本函数，避免"一次只起一个、再递归"时被下载时长拖住、
-	// 导致有空槽也迟迟补不上排队任务。
+	// 单轮循环把可启动的排队任务尽量填满到 maxParallel，每轮重新统计 active，
+	// 任务启动用 goroutine 不阻塞本函数。窗口内新添加的任务保持排队，
+	// 窗口结束后由 evalSchedule 触发补跑。
+	// 定时暂停窗口生效时，只放行"用户手动恢复"的排队任务（userResumed）；
+	// 先在锁外判定，暂停窗口未生效（绝大多数情况）时行为与原来完全一致。
+	pausedWindow := m.schedPauseActive()
 	m.mu.Lock()
 	for {
 		active := 0
@@ -414,7 +430,7 @@ func (m *TaskManager) schedule() {
 		var pick *Task
 		for _, id := range m.order {
 			t := m.tasks[id]
-			if t.Status == StatusQueued {
+			if t.Status == StatusQueued && (!pausedWindow || t.userResumed) {
 				pick = t
 				break
 			}
@@ -422,6 +438,7 @@ func (m *TaskManager) schedule() {
 		if pick == nil {
 			break
 		}
+		pick.userResumed = false // 启动即清除标记
 		// 占位（check-then-act 竞态防护：先标记非 Queued，避免并发 schedule 重复选中同任务）
 		if pick.AudioTarget != nil {
 			pick.Status = StatusConverting // 音频占位
@@ -802,6 +819,9 @@ func (m *TaskManager) Resume(id string) bool {
 	t.Status = StatusQueued
 	t.Log = "等待执行（恢复）..."
 	t.OutputFile = ""
+	// 手动恢复标记：定时暂停窗口内用户主动恢复的任务允许立即启动（用户覆盖优先）。
+	// retryFailedForSchedule 走的也是这里，但其只在 full/limit 窗口触发，无冲突。
+	t.userResumed = true
 	m.mu.Unlock()
 
 	m.saveTasks() // 持久化
@@ -1585,9 +1605,11 @@ func (m *TaskManager) ListFolders() []string {
 
 // taskRecord 是任务的可序列化形式（剥离运行时字段：cfg/cancel/dl/startedAt）
 type dbFile struct {
-	MaxParallel int          `json:"max_parallel"`
-	RateLimitMB int          `json:"rate_limit_mb"`
-	Tasks       []taskRecord `json:"tasks"`
+	MaxParallel     int            `json:"max_parallel"`
+	RateLimitMB     int            `json:"rate_limit_mb"`
+	ScheduleEnabled bool           `json:"schedule_enabled"`
+	ScheduleRules   []ScheduleRule `json:"schedule_rules,omitempty"`
+	Tasks           []taskRecord   `json:"tasks"`
 }
 
 type taskRecord struct {
@@ -1651,16 +1673,21 @@ func (m *TaskManager) saveTasks() {
 			AudioTarget:    t.AudioTarget,
 		})
 	}
-	// max_parallel + 全局限速一并持久化到任务 JSON，重启后沿用用户设置
+	// max_parallel + 全局限速 + 定时计划一并持久化到任务 JSON，重启后沿用用户设置
 	maxParallel := m.maxParallel
 	rateLimitMB := m.RateLimit()
+	m.schedMu.Lock()
+	schedEnabled, schedRules := m.schedEnabled, append([]ScheduleRule(nil), m.schedRules...)
+	m.schedMu.Unlock()
 	dbPath := m.dbPath
 	m.mu.RUnlock()
 
 	data, err := json.MarshalIndent(dbFile{
-		MaxParallel: maxParallel,
-		RateLimitMB: rateLimitMB,
-		Tasks:       records,
+		MaxParallel:     maxParallel,
+		RateLimitMB:     rateLimitMB,
+		ScheduleEnabled: schedEnabled,
+		ScheduleRules:   schedRules,
+		Tasks:           records,
 	}, "", "  ")
 	if err != nil {
 		log.Printf("[持久化] 序列化任务历史失败: %v", err)
@@ -1788,6 +1815,15 @@ func (m *TaskManager) LoadTasks() {
 		m.limitLimiter.SetRate(int64(dbData.RateLimitMB) * 1024 * 1024)
 		m.limitMu.Unlock()
 	}
+	// 定时计划：恢复规则后启动评估循环（goroutine 只启一次）。
+	//schedApplied 初始化为空；首个 tick 会按当前时刻评估应生效的规则。
+	m.schedMu.Lock()
+	m.schedEnabled = dbData.ScheduleEnabled
+	if len(dbData.ScheduleRules) > 0 {
+		m.schedRules = append([]ScheduleRule(nil), dbData.ScheduleRules...)
+	}
+	m.schedMu.Unlock()
+	m.startScheduleLoop()
 	m.mu.Lock()
 	// 按 createdAt 升序恢复，再反转入 order（最新在前）
 	for _, r := range dbData.Tasks {

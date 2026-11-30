@@ -832,6 +832,18 @@
             <input type="number" id="mpInput" min="1" max="99" step="1" value="3" style="width:100%; box-sizing:border-box; margin-top:6px;">
             <label style="font-size:12.5px; font-weight:600; color:var(--muted); margin-top:14px; display:block;">全局限速（MB/s，0 为不限速）</label>
             <input type="number" id="rlInput" min="0" step="1" value="0" style="width:100%; box-sizing:border-box; margin-top:6px;">
+            <div style="border-top:1px solid var(--border); margin-top:16px; padding-top:14px;">
+                <div style="display:flex; align-items:center; justify-content:space-between;">
+                    <label style="font-size:12.5px; font-weight:600; color:var(--muted);">定时计划（每天自动切换）</label>
+                    <label style="font-size:12.5px; display:flex; align-items:center; gap:5px; cursor:pointer;">
+                        <input type="checkbox" id="schedEnabled"> 启用
+                    </label>
+                </div>
+                <div id="schedRulesList" style="margin-top:8px; display:flex; flex-direction:column; gap:6px;"></div>
+                <button type="button" class="btn btn-ghost" id="schedAddBtn" style="margin-top:8px; font-size:12.5px;">＋ 添加规则</button>
+                <p id="schedApplied" style="color:var(--accent); font-size:12px; margin:8px 0 0; display:none;"></p>
+                <p style="color:var(--faint); font-size:12px; line-height:1.5; margin:6px 0 0;">按服务器本地时间每天循环生效。暂停全部只暂停「下载中/排队中」的任务，窗口结束后自动恢复（你手动恢复过的不会再动）；限速会在下个切换点恢复原状。勾选「重试失败」的规则在窗口开始时会把全部失败任务重新入队。</p>
+            </div>
             <div style="display:flex; gap:10px; margin-top:18px;">
                 <button type="button" class="btn btn-main" id="mpSave" style="flex:1;">保存</button>
                 <button type="button" class="btn btn-secondary" id="mpCancel" style="flex:1;" onclick="closeMpModal()">取消</button>
@@ -1541,7 +1553,66 @@
             }
         }
 
-        // ============ 下载设置（并发数 + 全局限速） ============
+        // ============ 下载设置（并发数 + 全局限速 + 定时计划） ============
+        // 定时计划行渲染与收集
+        function schedRowHTML(rule) {
+            rule = rule || { time: '01:00', action: 'full', limit_kb: 50, retry: false };
+            return `<div class="sched-row" style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                <input type="time" class="sched-time" value="${rule.time || '01:00'}" style="flex:0 0 118px;">
+                <select class="sched-action" style="flex:1; min-width:96px;">
+                    <option value="full">全速下载</option>
+                    <option value="limit">限速下载</option>
+                    <option value="pause">暂停全部</option>
+                </select>
+                <input type="number" class="sched-limit" min="1" placeholder="KB/s" value="${rule.limit_kb || ''}" style="flex:0 0 86px; display:none;">
+                <label class="sched-retry-wrap" style="font-size:12px; display:flex; align-items:center; gap:4px; cursor:pointer; white-space:nowrap;" title="窗口开始时，把全部失败的任务重新入队重试">
+                    <input type="checkbox" class="sched-retry" ${rule.retry ? 'checked' : ''}> 重试失败
+                </label>
+                <button type="button" class="btn btn-sm btn-secondary sched-del" title="删除此规则" style="flex:0 0 32px; padding:0;">×</button>
+            </div>`;
+        }
+        function schedToggleLimit(row) {
+            const action = row.querySelector('.sched-action').value;
+            row.querySelector('.sched-limit').style.display = action === 'limit' ? '' : 'none';
+            // 暂停全部时重试无意义，隐藏勾选框
+            row.querySelector('.sched-retry-wrap').style.display = action === 'pause' ? 'none' : '';
+        }
+        function renderSchedule(data) {
+            const list = document.getElementById('schedRulesList');
+            list.innerHTML = '';
+            (data.rules && data.rules.length ? data.rules : []).forEach(function(r) {
+                list.insertAdjacentHTML('beforeend', schedRowHTML(r));
+            });
+            const rows = list.querySelectorAll('.sched-row');
+            rows.forEach(function(row) {
+                const r = data.rules[Array.prototype.indexOf.call(rows, row)];
+                row.querySelector('.sched-action').value = r.action || 'full';
+                row.querySelector('.sched-retry').checked = !!r.retry;
+                schedToggleLimit(row);
+            });
+            document.getElementById('schedEnabled').checked = !!data.enabled;
+            const appliedEl = document.getElementById('schedApplied');
+            if (data.enabled && data.applied_desc) {
+                appliedEl.textContent = '当前生效：' + data.applied_desc;
+                appliedEl.style.display = '';
+            } else {
+                appliedEl.style.display = 'none';
+            }
+        }
+        function collectSchedule() {
+            const rules = [];
+            document.querySelectorAll('#schedRulesList .sched-row').forEach(function(row) {
+                const action = row.querySelector('.sched-action').value;
+                rules.push({
+                    time: row.querySelector('.sched-time').value,
+                    action: action,
+                    limit_kb: parseInt(row.querySelector('.sched-limit').value, 10) || 0,
+                    retry: action !== 'pause' && row.querySelector('.sched-retry').checked
+                });
+            });
+            return { enabled: document.getElementById('schedEnabled').checked, rules: rules };
+        }
+
         async function openMpModal() {
             document.getElementById('mpInput').value = document.getElementById('dockMax').textContent || 3;
             // 拉取当前全局限速并预填（异步失败则保留默认 0=不限速）
@@ -1552,6 +1623,13 @@
                 const json = await r.json();
                 if (json && typeof json.rate_limit_mb === 'number') rlInput.value = json.rate_limit_mb;
             } catch (e) {}
+            // 定时计划：拉取规则渲染（失败则给空列表，保存时服务端会校验兜底）
+            try {
+                const r = await apiFetch('/api/schedule');
+                renderSchedule(await r.json());
+            } catch (e) {
+                renderSchedule({ enabled: false, rules: [] });
+            }
             document.getElementById('mpModal').style.display = 'block';
             setTimeout(() => document.getElementById('mpInput').focus(), 0);
         }
@@ -1564,6 +1642,17 @@
             if (mp > 99) { showToast('并发数过大，最大 99', 'error'); return; }
             let rl = parseInt(document.getElementById('rlInput').value, 10);
             if (!rl || rl < 0) rl = 0;
+            // 定时计划入参校验（前端先挡一轮，服务端还会再校验）
+            const sched = collectSchedule();
+            if (sched.enabled && sched.rules.length === 0) {
+                showToast('定时计划已启用但没有规则，请添加或关闭启用', 'error'); return;
+            }
+            for (const r of sched.rules) {
+                if (!r.time) { showToast('定时计划有规则未填时间', 'error'); return; }
+                if (r.action === 'limit' && (!r.limit_kb || r.limit_kb < 1)) {
+                    showToast('限速规则需填写大于 0 的 KB/s 值', 'error'); return;
+                }
+            }
             const saveBtn = document.getElementById('mpSave');
             saveBtn.disabled = true;
             try {
@@ -1577,9 +1666,27 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ value: rl })
                 });
+                const sr = await apiFetch('/api/schedule', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(sched)
+                });
+                if (!sr.ok) {
+                    let msg = '定时计划保存失败';
+                    try { msg = (await sr.json()).error || msg; } catch (e) {}
+                    throw new Error(msg);
+                }
+                // 服务端会对同一时刻的重复规则去重（保留列表靠后那条），
+                // 返回去重后的规则；数量有变化就回写列表并提示
+                let saved = sched;
+                try { saved = await sr.json(); } catch (e) {}
+                const n = (saved.rules && saved.rules.length) || sched.rules.length;
+                const deduped = n !== sched.rules.length;
+                if (deduped) renderSchedule(saved);
                 closeMpModal();
                 refreshNow(); // 并发/限速改动立即反映到状态坞（数据随 /api/tasks 回来）
-                showToast(`并发数已设为 ${mp}` + (rl > 0 ? `，全局限速 ${rl} MB/s` : ''));
+                showToast(`并发数已设为 ${mp}` + (rl > 0 ? `，全局限速 ${rl} MB/s` : '')
+                    + (sched.enabled ? `；定时计划 ${n} 条已生效` + (deduped ? '（同一时刻的重复规则已保留靠后一条）' : '') : ''));
             } catch (err) {
                 showToast(err.message || '保存失败', 'error');
             } finally {
@@ -1587,6 +1694,17 @@
             }
         }
         document.getElementById('mpSave').onclick = saveMaxParallel;
+        // 定时计划：添加规则 / 删除规则 / 动作切换显示限速输入（事件委托）
+        document.getElementById('schedAddBtn').addEventListener('click', function() {
+            document.getElementById('schedRulesList').insertAdjacentHTML('beforeend', schedRowHTML());
+        });
+        document.getElementById('schedRulesList').addEventListener('click', function(e) {
+            const btn = e.target.closest('.sched-del');
+            if (btn) btn.closest('.sched-row').remove();
+        });
+        document.getElementById('schedRulesList').addEventListener('change', function(e) {
+            if (e.target.classList.contains('sched-action')) schedToggleLimit(e.target.closest('.sched-row'));
+        });
         document.getElementById('mpInput').addEventListener('keydown', function(e) {
             if (e.key === 'Enter') { e.preventDefault(); saveMaxParallel(); }
         });
