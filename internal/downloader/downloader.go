@@ -745,13 +745,47 @@ func (d *Downloader) pickTLSSpec() utls.ClientHelloID {
 }
 
 // fetchPlaylist 下载 m3u8 文本
+// StreamPlaylistFile / StreamPlaylistURLFile：媒体清单及其源 URL 的本地缓存文件名。
+// 下载开始时把媒体清单原文存到临时目录，在线播代理直接复用——
+// 首次播放无需再到源站走"主清单→媒体清单"两趟串行往返。
+const (
+	StreamPlaylistFile    = "_stream_playlist.m3u8"
+	StreamPlaylistURLFile = "_stream_playlist.src"
+)
+
 func (d *Downloader) fetchPlaylist(ctx context.Context, url string) (*m3u8.Playlist, error) {
 	body, err := d.httpGet(ctx, url)
 	if err != nil {
 		return nil, err
 	}
 	defer body.Close()
-	return m3u8.Parse(body, url)
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return nil, err
+	}
+	pl, err := m3u8.Parse(bytes.NewReader(raw), url)
+	if err != nil {
+		return nil, err
+	}
+	SavePlaylistCache(d.cfg.TempDir, url, pl, raw, d.logger)
+	return pl, nil
+}
+
+// SavePlaylistCache 媒体清单（非 master）落盘到临时目录供在线播复用（VOD 清单不变；
+// live 清单在线播会按 3s 间隔自己重拉，缓存文件过期也无碍）。失败静默不影响下载。
+func SavePlaylistCache(tempDir, url string, pl *m3u8.Playlist, raw []byte, logf func(format string, v ...interface{})) {
+	if pl == nil || pl.IsMaster || tempDir == "" {
+		return
+	}
+	if werr := os.WriteFile(filepath.Join(tempDir, StreamPlaylistFile), raw, 0o644); werr != nil {
+		if logf != nil {
+			logf("保存清单缓存失败(不影响下载): %v", werr)
+		}
+		return
+	}
+	if werr := os.WriteFile(filepath.Join(tempDir, StreamPlaylistURLFile), []byte(url), 0o644); werr != nil && logf != nil {
+		logf("保存清单源URL失败(不影响下载): %v", werr)
+	}
 }
 
 // fetchKey 下载 AES key

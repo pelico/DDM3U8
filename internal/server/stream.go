@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/cipher"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -89,8 +91,14 @@ func (m *TaskManager) StreamTask(id string) (*streamTaskInfo, error) {
 // streamState 每任务的在线播状态：共享拉流客户端 + media playlist 缓存。
 // 同一任务多个播放器会话/多次分片请求复用 uTLS client 与解密 key。
 type streamState struct {
+	id       string // 任务 ID（日志定位用）
 	client   *downloader.StreamClient
 	playlist *m3u8.Playlist // 最近一次成功拉取的 media playlist
+
+	// plFromCache：当前 playlist 是否来自下载阶段落盘的清单缓存。
+	// 带 token 签名的源站 URL 会过期，分片拉取 403/410 时据此失效缓存、
+	// 下一次清单请求改走源站拿新鲜 URL。
+	plFromCache bool
 
 	// playlist 拉取串行化（单飞）：并发请求排队等第一次拉取结果，避免
 	// 播放预检 + hls.js + 分片请求同时打到源站各拉一份清单
@@ -121,7 +129,7 @@ func (s *Server) streamStateFor(id string, info *streamTaskInfo) (*streamState, 
 	if err := client.EnsureClient(); err != nil {
 		return nil, fmt.Errorf("初始化拉流客户端: %w", err)
 	}
-	st := &streamState{client: client, prefetchRunning: make(map[int]bool)}
+	st := &streamState{id: id, client: client, prefetchRunning: make(map[int]bool)}
 	s.streams[id] = st
 	return st, nil
 }
@@ -142,15 +150,39 @@ func (s *Server) loadPlaylist(st *streamState, info *streamTaskInfo) (*m3u8.Play
 	if st.playlist != nil && time.Since(st.plFetchedAt) < 3*time.Second {
 		return st.playlist, nil
 	}
+	// 本地缓存快路径：下载开始时任务已在临时目录存过媒体清单（VOD 不变），
+	// 直接复用，跳过"主清单→媒体清单"两趟源站串行往返——首次播放不再等源站。
+	// 带签名 token 的清单 URL 可能过期：分片 403/410 时由 streamSeg 失效本缓存。
+	if st.playlist == nil && info.TempDir != "" {
+		if raw, rerr := os.ReadFile(filepath.Join(info.TempDir, downloader.StreamPlaylistFile)); rerr == nil {
+			srcURL := info.URL
+			if b, e2 := os.ReadFile(filepath.Join(info.TempDir, downloader.StreamPlaylistURLFile)); e2 == nil && len(bytes.TrimSpace(b)) > 0 {
+				srcURL = strings.TrimSpace(string(b))
+			}
+			if pl, perr := m3u8.Parse(bytes.NewReader(raw), srcURL); perr == nil && !pl.IsLive && len(pl.Segments) > 0 {
+				st.playlist = pl
+				st.plFromCache = true
+				st.plFetchedAt = time.Now()
+				log.Printf("[stream %s] 清单命中本地缓存(下载阶段落盘): %d 分片, 0ms", st.id, len(pl.Segments))
+				return pl, nil
+			}
+		}
+	}
 	var lastErr error
+	t0 := time.Now()
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			// 退避重试：源站瞬时抖动（限流/断连）第二次基本都能过
 			time.Sleep(time.Duration(attempt) * 700 * time.Millisecond)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		hops := 0
+		fStart := time.Now()
 		pl, err := st.client.FetchPlaylist(ctx, info.URL)
-		if err == nil {
+		hops++
+		masterMs := -1 // 源 URL 是媒体清单（非 master）时保持 -1，日志里好区分
+		if err == nil && pl.IsMaster {
+			masterMs = int(time.Since(fStart).Milliseconds())
 			for pl.IsMaster && len(pl.Variants) > 0 {
 				best := pl.Variants[0]
 				for _, v := range pl.Variants[1:] {
@@ -158,7 +190,10 @@ func (s *Server) loadPlaylist(st *streamState, info *streamTaskInfo) (*m3u8.Play
 						best = v
 					}
 				}
+				mStart := time.Now()
 				pl, err = st.client.FetchPlaylist(ctx, best.URI)
+				hops++
+				log.Printf("[stream %s] 媒体清单(选码率)耗时 %dms", st.id, time.Since(mStart).Milliseconds())
 				if err != nil {
 					break
 				}
@@ -166,7 +201,10 @@ func (s *Server) loadPlaylist(st *streamState, info *streamTaskInfo) (*m3u8.Play
 		}
 		cancel()
 		if err == nil && len(pl.Segments) > 0 {
+			log.Printf("[stream %s] 清单就绪: 请求 %d 次, 总耗时 %dms (主清单 %dms), 分片 %d, live=%v",
+				st.id, hops, time.Since(t0).Milliseconds(), masterMs, len(pl.Segments), pl.IsLive)
 			st.playlist = pl
+			st.plFromCache = false // 来自源站的新鲜清单
 			st.plFetchedAt = time.Now()
 			return pl, nil
 		}
@@ -174,6 +212,8 @@ func (s *Server) loadPlaylist(st *streamState, info *streamTaskInfo) (*m3u8.Play
 			err = fmt.Errorf("播放列表中没有分片")
 		}
 		lastErr = err
+		log.Printf("[stream %s] 清单拉取失败(尝试 %d/%d, 已耗时 %dms): %v",
+			st.id, attempt+1, 3, time.Since(t0).Milliseconds(), err)
 		// live 重拉失败：回退上一份清单，宁可内容旧一拍也不给前端 502
 		if st.playlist != nil && st.playlist.IsLive {
 			return st.playlist, nil
@@ -330,6 +370,15 @@ func (s *Server) streamSeg(w http.ResponseWriter, r *http.Request, id string, in
 	//（byte-range 分片一个物理文件切多段，缓存键复杂，helper 内直接透传不落盘）
 	data, err := s.fetchAndCacheSeg(st, pl, info, seg, segPath, r.Context())
 	if err != nil {
+		// 缓存清单里的 URL 可能带签名 token 已过期（403/410）：
+		// 失效缓存清单，下一次清单请求改走源站拿新鲜 URL
+		if st.plFromCache && (strings.Contains(err.Error(), "HTTP 403") || strings.Contains(err.Error(), "HTTP 410")) {
+			st.plMu.Lock()
+			st.playlist = nil
+			st.plFromCache = false
+			st.plMu.Unlock()
+			log.Printf("[stream %s] 缓存清单分片 %d 拉取被拒(%v)，清单缓存已失效，将改走源站", st.id, idx, err)
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "拉取分片失败: " + err.Error()})
 		return
 	}
